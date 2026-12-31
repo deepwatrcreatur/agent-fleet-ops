@@ -19,6 +19,7 @@ class AgentEvent:
     blocked_kind: what a blocked agent waits for: permission, question or auth.
     chunk: text is a streamed fragment, to be continued on the same line.
     failed: a tool call or command failed, though the agent itself carries on.
+    session_id: on init events, the harness's id for the session, if it is a safe one.
     """
 
     kind: str
@@ -27,6 +28,7 @@ class AgentEvent:
     blocked_kind: str | None = None
     chunk: bool = False
     failed: bool = False
+    session_id: str | None = None
 
 
 REQUESTS = {
@@ -38,6 +40,21 @@ REQUESTS = {
     "auth": ("auth", "auth_required", "authentication_required", "auth.required"),
 }
 EDIT_TOOLS = ("edit", "multiedit", "write", "notebookedit", "patch", "apply_patch", "edit_file", "write_file")
+# Never starts with a dash, so an id cannot be taken for an option when it is put in a command.
+SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+RESUME_COMMANDS = {
+    "claude": ("claude", "--resume"),
+    "codex": ("codex", "exec", "resume"),
+    "agy": ("agy", "--resume"),
+    "opencode": ("opencode", "--session"),
+}
+
+
+def resume_argv(harness: str, session_id: str | None) -> list[str] | None:
+    """The command that resumes a session, or None if there is no safe one."""
+    if harness not in RESUME_COMMANDS or not session_id or not SESSION_ID.fullmatch(session_id):
+        return None
+    return [*RESUME_COMMANDS[harness], session_id]
 
 
 def obj(value: Any) -> dict:
@@ -71,6 +88,11 @@ def working(kind: str, text: str, failed: bool = False) -> AgentEvent:
     return AgentEvent(kind, "working", text, failed=failed)
 
 
+def initialized(text: str, session_id: Any) -> AgentEvent:
+    safe = isinstance(session_id, str) and SESSION_ID.fullmatch(session_id)
+    return AgentEvent("init", "working", text, session_id=session_id if safe else None)
+
+
 def finished(failed: Any, text: str) -> AgentEvent:
     state = "error" if failed else "done"
     return AgentEvent(state, state, text)
@@ -98,9 +120,10 @@ def tool(name: Any, details: dict) -> AgentEvent:
 
 
 def parse_claude(event: dict, tag: Any) -> Iterator[AgentEvent]:
-    """Claude Code's stream-json, which agy shares."""
+    """Claude Code's stream-json."""
     if tag == "system" and event.get("subtype") == "init":
-        yield working("init", f"Initialized {event.get('model', 'agent')} ({str(event.get('session_id', ''))[:8]})")
+        yield initialized(f"Initialized {event.get('model', 'agent')} ({str(event.get('session_id', ''))[:8]})",
+                          event.get("session_id"))
     elif tag == "assistant":
         for block in objects(obj(event.get("message")).get("content")):
             if block.get("type") == "text":
@@ -121,9 +144,24 @@ def parse_claude(event: dict, tag: Any) -> Iterator[AgentEvent]:
         yield finished(event.get("is_error") or sub not in ("success", "done"), summary)
 
 
+def parse_agy(event: dict, tag: Any) -> Iterator[AgentEvent]:
+    """agy's own init and result events, or Claude-style stream-json."""
+    name = event.get("event")
+    if name == "init":
+        session_id = event.get("conversation_id")
+        yield initialized(f"Initialized agent ({str(session_id or '')[:8]})", session_id)
+    elif name == "result":
+        result = obj(event.get("result"))
+        status = str(result.get("status") or "done")
+        detail = result.get("error") or result.get("response")
+        yield finished(status.lower() not in ("success", "done"), f"{status}\n{detail}" if detail else status)
+    else:
+        yield from parse_claude(event, tag)
+
+
 def parse_codex(event: dict, tag: Any) -> Iterator[AgentEvent]:
     if tag == "thread.started":
-        yield working("init", f"Thread {event.get('thread_id', '')} started")
+        yield initialized(f"Thread {event.get('thread_id', '')} started", event.get("thread_id"))
     elif tag == "turn.completed":
         tokens = obj(event.get("usage")).get("output_tokens")
         yield finished(False, f"Completed (output_tokens={tokens})" if tokens is not None else "Turn completed")
@@ -148,7 +186,7 @@ def parse_codex(event: dict, tag: Any) -> Iterator[AgentEvent]:
 def parse_opencode(event: dict, tag: Any) -> Iterator[AgentEvent]:
     part = obj(event.get("part"))
     if tag == "step_start":
-        yield working("init", "Step started")
+        yield initialized("Step started", event.get("sessionID") or part.get("sessionID"))
     elif tag == "text" or part.get("type") == "text":
         yield working("text", str(part.get("text") or event.get("text") or ""))
     elif tag == "tool_use" or part.get("type") == "tool":
@@ -209,7 +247,7 @@ def parse_generic(event: dict, tag: Any, data: dict | None = None) -> Iterator[A
 
 PARSERS = {
     "claude": parse_claude,
-    "agy": parse_claude,
+    "agy": parse_agy,
     "codex": parse_codex,
     "opencode": parse_opencode,
     "copilot": parse_copilot,
