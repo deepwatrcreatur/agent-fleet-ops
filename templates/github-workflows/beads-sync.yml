@@ -1,0 +1,49 @@
+name: Beads sync
+"on":
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions: {}
+jobs:
+  no-beads-on-main:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Reject tracked queue data in the merge result
+        run: |
+          if git ls-files --error-unmatch -- .beads >/dev/null 2>&1; then
+            echo "::error::Keep .beads on beads-queue"
+            exit 1
+          fi
+
+  sync:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    concurrency: beads-issue-sync
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/heads/beads-queue
+          path: _queue
+          persist-credentials: false
+      - name: Validate and reconcile linked issues
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          git -C _queue show HEAD:.beads/issues.jsonl > "$RUNNER_TEMP/issues.jsonl"
+          python3 scripts/sync_beads_to_github.py --repo "$GITHUB_REPOSITORY" \
+            --jsonl "$RUNNER_TEMP/issues.jsonl"

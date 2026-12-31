@@ -1,0 +1,62 @@
+name: Queue Pages
+"on":
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions: {}
+concurrency:
+  group: queue-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      pages: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/heads/beads-queue
+          path: _queue
+          persist-credentials: false
+      - name: Render queue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git -C _queue show HEAD:.beads/issues.jsonl > "$RUNNER_TEMP/issues.jsonl"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=all&per_page=100" \
+            | jq -s 'add // []' > "$RUNNER_TEMP/prs.json"
+          python3 scripts/render_queue.py --repo "$GITHUB_REPOSITORY" \
+            --jsonl "$RUNNER_TEMP/issues.jsonl" --prs-json "$RUNNER_TEMP/prs.json" \
+            --queue-sha "$(git -C _queue rev-parse HEAD)" --out docs/queue.md
+      - uses: actions/configure-pages@v5
+        id: pages
+      - uses: actions/jekyll-build-pages@v1
+        with:
+          source: ./docs
+          destination: ./_site
+          baseurl: ${{ steps.pages.outputs.base_path }}
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./_site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v5
+        id: deployment

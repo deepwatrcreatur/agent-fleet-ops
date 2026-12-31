@@ -71,5 +71,5 @@ afo-board --session darwinbox --repo darwinbox --include-hc
 
 1. **Multi-harness verification:** end-to-end stream adapters and tests for `agy`, `opencode` (including free-model tiers), `copilot`, and `nix-deepseek-harness`.
 2. **`iroh` QUIC transport shim:** roaming-safe, zero-Tailscale/zero-Cloudflare P2P + encrypted-relay transport (QUIC connection migration on 1-bar mobile connectivity) usable underneath Rex, T3 Code, or custom bridges.
-3. **Companion Nix packaging:** package `vanducng/rexboard` (MIT) and reusable GitHub Actions workflows cleanly alongside `afo-*`.
+3. **Companion tools:** see [local rexboard packaging and bvr](docs/companions.md) and [GitHub queue projections](docs/github-sync.md).
 4. **OSC 7577 resume records:** emit authenticated resume commands (`claude --resume`, `codex exec resume`, `agy -r`, `opencode -s`) for crash/restart continuity.
