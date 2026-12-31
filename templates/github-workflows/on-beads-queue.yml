@@ -1,0 +1,18 @@
+name: Project queue
+"on":
+  push:
+    branches: [beads-queue]
+permissions: {}
+jobs:
+  pages:
+    uses: OWNER/REPO/.github/workflows/pages.yml@main
+    permissions:
+      contents: read
+      pull-requests: read
+      pages: write
+      id-token: write
+  issues:
+    uses: OWNER/REPO/.github/workflows/beads-sync.yml@main
+    permissions:
+      contents: read
+      issues: write
