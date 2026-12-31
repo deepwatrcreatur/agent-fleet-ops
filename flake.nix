@@ -45,7 +45,14 @@
       checks = forAllSystems (system:
         let pkgs = import nixpkgs { inherit system; };
         in {
+          osc7501 = pkgs.runCommand "afo-osc7501-tests" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+            cd ${./.}
+            test -f tests/test_osc7501_stream.py
+            python3 -B -m unittest discover -s tests -v
+            touch $out
+          '';
           syntax = pkgs.runCommand "afo-python-syntax" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+            export PYTHONPYCACHEPREFIX="$TMPDIR/pycache"
             python3 -m py_compile \
               ${./bin/afo-osc7501-stream} \
               ${./bin/afo-board} \

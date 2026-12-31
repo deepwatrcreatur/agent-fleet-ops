@@ -2,7 +2,7 @@
 """Translate headless coding-agent JSON/text streams into live output + native OSC 7501.
 
 Supports: claude, codex, agy, opencode, copilot, deepseek, generic.
-Works identically in Rex, herdr-core (hc), rexboard, and any OSC 7501 terminal.
+See docs/harnesses.md for supported inputs and verification status.
 """
 from __future__ import annotations
 
@@ -12,14 +12,19 @@ import json
 import os
 import re
 import sys
-from typing import Any
+
+SEGMENT = re.compile(r"[A-Za-z0-9_.+-]{1,32}")
+CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]+")
 
 
-def b64_clean(text: str, max_len: int = 120) -> str:
-    clean = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", text).strip()
+def b64_clean(text: str, max_len: int = 120, max_bytes: int = 2048) -> str:
+    clean = CONTROLS.sub(" ", text).strip()
     if len(clean) > max_len:
         clean = clean[: max_len - 3] + "..."
-    return base64.b64encode(clean.encode("utf-8")).decode("ascii")
+    data = clean.encode()
+    if len(data) > max_bytes:
+        data = data[:max_bytes - 3].decode("utf-8", "ignore").encode() + b"..."
+    return base64.b64encode(data).decode("ascii")
 
 
 def emit_osc7501(
@@ -36,7 +41,7 @@ def emit_osc7501(
         f"state={state}",
         f"app={app}",
         f"id={record_id}",
-        f"title={b64_clean(title, 60)}",
+        f"title={b64_clean(title, 60, 192)}",
         f"msg={b64_clean(msg, 120)}",
     ]
     if kind:
@@ -47,135 +52,183 @@ def emit_osc7501(
     sys.stdout.flush()
 
 
-def first_summary(obj: dict[str, Any], keys: tuple[str, ...]) -> str:
-    for k in keys:
-        if k in obj and obj[k] is not None:
-            val = str(obj[k]).strip()
-            if val:
-                return val if len(val) <= 100 else val[:97] + "..."
-    return ""
+def obj(value):
+    return value if isinstance(value, dict) else {}
 
 
-def handle_claude_or_agy(evt: dict[str, Any], emit) -> bool:
-    etype = evt.get("type")
-    if etype == "system" and evt.get("subtype") == "init":
-        model = evt.get("model", "agent")
-        sid = str(evt.get("session_id", ""))
-        print(f"[init] model={model} session={sid}", flush=True)
-        emit("working", f"Initialized {model} ({sid[:8]})")
-        return False
-    if etype == "assistant":
-        msg = evt.get("message", {})
-        for block in msg.get("content", []):
-            btype = block.get("type")
-            if btype == "text":
-                text = str(block.get("text", "")).strip()
-                if text:
-                    print(f"\n{text}\n", flush=True)
-                    emit("working", text.splitlines()[0])
-            elif btype == "tool_use":
-                name = str(block.get("name", "tool"))
-                inp = block.get("input", {})
-                summary = (
-                    first_summary(inp, ("file_path", "path", "pattern", "command", "description"))
-                    if isinstance(inp, dict)
-                    else ""
-                )
-                print(f"[tool] {name}: {summary}", flush=True)
-                emit("working", f"{name}: {summary}" if summary else name)
-        return False
-    if etype == "result":
-        sub = str(evt.get("subtype", "done"))
-        is_err = bool(evt.get("is_error")) or sub not in ("success", "done")
-        parts = []
-        if evt.get("duration_ms") is not None:
-            parts.append(f"{evt['duration_ms'] / 1000:.1f}s")
-        if evt.get("total_cost_usd") is not None:
-            parts.append(f"${evt['total_cost_usd']:.4f}")
-        summary = f"{sub} ({' '.join(parts)})" if parts else sub
-        print(f"\n[done] {summary}", flush=True)
-        if evt.get("result"):
-            print(evt["result"], flush=True)
-        emit("error" if is_err else "done", summary)
-        return True
-    return False
+def objects(value):
+    if isinstance(value, list):
+        yield from (item for item in value if isinstance(item, dict))
 
 
-def handle_codex(evt: dict[str, Any], emit) -> bool:
-    etype = str(evt.get("type", ""))
-    if etype == "thread.started":
-        tid = str(evt.get("thread_id", ""))
-        print(f"[codex thread] {tid}", flush=True)
-        emit("working", f"Thread {tid[:8]} started")
-        return False
-    if etype in ("item.started", "item.completed"):
-        item = evt.get("item", {})
-        itype = item.get("type", "")
-        if itype == "command_execution":
-            cmd = str(item.get("command", ""))
-            if etype == "item.started":
-                print(f"[cmd] {cmd}", flush=True)
-                emit("working", f"cmd: {cmd}")
-            elif item.get("exit_code") not in (None, 0):
-                print(f"[cmd exit={item.get('exit_code')}] {cmd}", flush=True)
-        elif itype == "agent_message" and etype == "item.completed":
-            text = str(item.get("text", "")).strip()
-            if text:
-                print(f"\n{text}\n", flush=True)
-                emit("working", text.splitlines()[0])
-        elif itype == "reasoning" and etype == "item.completed":
-            text = str(item.get("text", "")).strip()
-            if text:
-                first = text.splitlines()[0]
-                print(f"[think] {first}", flush=True)
-                emit("working", first)
-        elif itype == "file_change" and etype == "item.completed":
-            paths = ", ".join(c.get("path", "") for c in item.get("changes", [])[:3])
-            print(f"[edit] {paths}", flush=True)
-            emit("working", f"edited: {paths}")
-        return False
-    if etype == "turn.completed":
-        out_tok = (evt.get("usage") or {}).get("output_tokens")
-        msg = f"Completed (output_tokens={out_tok})" if out_tok is not None else "Turn completed"
-        print(f"[codex done] {msg}", flush=True)
-        emit("done", msg)
-        return True
-    if etype in ("turn.failed", "error"):
-        err = (evt.get("error") or {}).get("message") or evt.get("message") or "Codex error"
-        print(f"[codex error] {err}", flush=True)
-        emit("error", str(err))
-        return True
-    return False
+REQUESTS = {
+    "permission": ("permission", "permission_request", "approval_required", "approval_request",
+                   "permission.asked", "permission.requested", "request_permission",
+                   "can_use_tool", "requestapproval", "permission.request"),
+    "question": ("question", "question.asked", "askuserquestion", "request_user_input",
+                 "user_input.requested", "requestuserinput"),
+    "auth": ("auth", "auth_required", "authentication_required", "auth.required"),
+}
 
 
-def handle_opencode(evt: dict[str, Any], emit) -> bool:
-    etype = str(evt.get("type", ""))
-    part = evt.get("part") if isinstance(evt.get("part"), dict) else {}
-    if etype == "text" or part.get("type") == "text":
-        text = str(part.get("text") or evt.get("text") or "").strip()
+def request_kind(event):
+    name = str(event).lower().rsplit("/", 1)[-1]
+    for kind, names in REQUESTS.items():
+        if name in names:
+            return kind
+    return None
+
+
+def prompt_kind(text):
+    if re.search(r"^(?:please )?(?:sign in|log in|authentication required|login required)\b", text, re.I):
+        return "auth"
+    if re.search(r"^(?:permission required|approval required|approve\b|allow\b.*\?|do you want to allow)|\[y/n\]", text, re.I):
+        return "permission"
+    if re.match(r"^(?:question:|input required|please enter\b)", text, re.I):
+        return "question"
+    return None
+
+
+def tool(name, details):
+    kind = request_kind(name)
+    summary = next((details[k] for k in ("title", "file_path", "path", "pattern", "command",
+                                         "description", "question", "status") if details.get(k)), "")
+    return ("blocked" if kind else "working", f"{name}: {summary}" if summary else str(name), kind)
+
+
+def parse_event(harness, event):
+    """Yield (state, display text, blocked kind) for one JSON object."""
+    tag = event.get("method") or event.get("type")
+    if harness == "generic":
+        tag = event.get("state") or event.get("status") or tag
+    data = obj(event.get("data"))
+    error = event.get("error")
+    if error or tag in ("error", "turn.failed", "session.error"):
+        detail = obj(obj(error).get("data")).get("message") or obj(error).get("message")
+        yield "error", str(detail or data.get("message") or event.get("message") or event.get("msg") or error or tag), None
+        return
+
+    request = obj(event.get("request"))
+    kind = request_kind(request.get("subtype") if tag == "control_request" else tag)
+    if tag == "blocked" or event.get("state") == "blocked":
+        kind = request_kind(event.get("kind")) or "question"
+    if kind:
+        yield "blocked", str(event.get("message") or event.get("msg") or request.get("tool_name") or tag or kind), kind
+        return
+
+    if harness == "generic" and tag == "done":
+        yield "done", str(event.get("msg") or event.get("message") or tag), None
+    elif harness in ("claude", "agy"):
+        if tag == "system" and event.get("subtype") == "init":
+            yield "working", f"Initialized {event.get('model', 'agent')} ({str(event.get('session_id', ''))[:8]})", None
+        elif tag == "assistant":
+            for block in objects(obj(event.get("message")).get("content")):
+                if block.get("type") == "text":
+                    yield "working", str(block.get("text", "")), None
+                elif block.get("type") == "tool_use":
+                    yield tool(block.get("name", "tool"), obj(block.get("input")))
+        elif tag == "result":
+            sub = event.get("subtype", "done")
+            failed = event.get("is_error") or sub not in ("success", "done")
+            metrics = []
+            duration, cost = event.get("duration_ms"), event.get("total_cost_usd")
+            if isinstance(duration, (int, float)) and abs(duration) < 10**20:
+                metrics.append(f"{duration / 1000:.1f}s")
+            if isinstance(cost, (int, float)) and abs(cost) < 10**20:
+                metrics.append(f"${cost:.4f}")
+            summary = f"{sub} ({' '.join(metrics)})" if metrics else str(sub)
+            if event.get("result"):
+                summary += "\n" + str(event["result"])
+            yield "error" if failed else "done", summary, None
+
+    elif harness == "codex":
+        item = obj(event.get("item"))
+        if tag == "thread.started":
+            yield "working", f"Thread {event.get('thread_id', '')} started", None
+        elif tag == "turn.completed":
+            tokens = obj(event.get("usage")).get("output_tokens")
+            yield "done", f"Completed (output_tokens={tokens})" if tokens is not None else "Turn completed", None
+        elif tag in ("item.started", "item.completed"):
+            name = item.get("type")
+            if name == "command_execution":
+                code = item.get("exit_code")
+                if tag == "item.started" or code not in (None, 0):
+                    yield "working", f"[cmd exit={code}] {item.get('command', '')}" if code is not None else f"cmd: {item.get('command', '')}", None
+            elif tag == "item.completed" and name in ("agent_message", "reasoning"):
+                yield "working", str(item.get("text", "")), None
+            elif name == "file_change":
+                paths = [str(c.get("path", "")) for c in objects(item.get("changes"))]
+                yield "working", "edited: " + ", ".join(paths[:3]), None
+            elif request_kind(name):
+                yield tool(name, item)
+
+    elif harness == "opencode":
+        part = obj(event.get("part"))
+        if tag == "step_start":
+            yield "working", "Step started", None
+        elif tag == "text" or part.get("type") == "text":
+            yield "working", str(part.get("text") or event.get("text") or ""), None
+        elif tag == "tool_use" or part.get("type") == "tool":
+            yield tool(part.get("tool") or event.get("tool") or "tool", obj(part.get("state")))
+        elif tag in ("step_finish", "session.idle"):
+            reason = str(part.get("reason") or event.get("reason") or tag)
+            state = "done" if reason in ("stop", "end_turn", "session.idle") else "working"
+            yield "error" if reason == "error" else state, reason, None
+
+    elif harness == "deepseek" and "choices" in event:
+        for choice in objects(event["choices"]):
+            message = obj(choice.get("delta")) or obj(choice.get("message"))
+            content = message.get("content") or choice.get("text")
+            if content:
+                yield "working", str(content), None
+            for call in objects(message.get("tool_calls")):
+                function = obj(call.get("function"))
+                if function.get("name"):
+                    yield tool(function["name"], function)
+            if choice.get("finish_reason") == "stop":
+                yield "done", "Completed", None
+
+    else:
+        if harness == "copilot":
+            update = obj(obj(event.get("params")).get("update"))
+            if update:
+                tag, data = update.get("sessionUpdate"), update
+            if tag in ("tool_call", "tool_call_update", "tool.execution_start", "tool.execution_complete"):
+                yield tool(data.get("toolName") or data.get("title") or "tool", data)
+                return
+            if tag in ("session.idle", "result"):
+                yield "error" if event.get("is_error") else "done", str(event.get("result") or tag), None
+                return
+        content = data.get("content") or data.get("deltaContent")
+        text = obj(content).get("text") or content or next(
+            (event[k] for k in ("msg", "message", "text", "status", "type") if event.get(k)), None)
         if text:
-            print(text, flush=True)
-            emit("working", text.splitlines()[0])
-        return False
-    if etype == "tool_use" or part.get("type") == "tool":
-        tool = str(part.get("tool") or evt.get("tool") or "tool")
-        state = part.get("state") if isinstance(part.get("state"), dict) else {}
-        title = str(state.get("title") or state.get("status") or tool)
-        print(f"[tool] {tool}: {title}", flush=True)
-        emit("working", f"{tool}: {title}")
-        return False
-    if etype in ("step_finish", "session.idle"):
-        reason = str(part.get("reason") or etype)
-        print(f"[opencode] {reason}", flush=True)
-        if reason in ("stop", "end_turn", "session.idle"):
-            emit("done", f"Completed ({reason})")
-            return True
-    if etype == "error":
-        msg = str((evt.get("error") or {}).get("message") or evt.get("message") or "OpenCode error")
-        print(f"[opencode error] {msg}", flush=True)
-        emit("error", msg)
-        return True
-    return False
+            kind = prompt_kind(str(text))
+            yield "blocked" if kind else "working", str(text), kind
+        else:
+            yield "working", json.dumps(event, ensure_ascii=False), None
+
+
+def parse_line(harness, line):
+    line = line.strip()
+    if harness == "deepseek":
+        if line.startswith((":", "event:", "id:", "retry:")):
+            return
+        line = line.removeprefix("data:").strip()
+        if line == "[DONE]":
+            yield "done", "Completed", None
+            return
+    if not line:
+        return
+    try:
+        event = json.loads(line)
+    except (ValueError, RecursionError):
+        event = None
+    if isinstance(event, dict):
+        yield from parse_event(harness, event)
+    else:
+        kind = prompt_kind(line)
+        yield "blocked" if kind else "working", line, kind
 
 
 def main() -> int:
@@ -191,51 +244,42 @@ def main() -> int:
     parser.add_argument("--log", default=None, help="Optional path to tee raw stdin stream")
     args = parser.parse_args()
 
-    app = args.app or args.harness
-    log_fh = open(args.log, "w", encoding="utf-8") if args.log else None
+    app = args.harness if args.app is None else args.app
+    segments = args.record_id.split("/")
+    if len(args.record_id) > 128 or len(segments) > 8 or not all(map(SEGMENT.fullmatch, segments)):
+        parser.error("invalid OSC 7501 id")
+    if not SEGMENT.fullmatch(app):
+        parser.error("invalid OSC 7501 app")
 
-    def emit(state: str, msg: str, kind: str | None = None) -> None:
+    def emit(state, msg, kind=None):
         emit_osc7501(state, msg, record_id=args.record_id, app=app, title=args.title, kind=kind)
 
-    emit("working", f"Starting {args.harness} worker")
-    final_sent = False
+    log = open(args.log, "w", encoding="utf-8") if args.log else None
+    last = "working"
+    emit(last, f"Starting {args.harness} worker")
     try:
         for raw in sys.stdin:
-            if log_fh:
-                log_fh.write(raw)
-                log_fh.flush()
-            line = raw.strip()
-            if not line:
-                continue
-            try:
-                evt = json.loads(line)
-            except json.JSONDecodeError:
-                print(line, flush=True)
-                if args.harness in ("copilot", "deepseek", "generic"):
-                    emit("working", line)
-                continue
-
-            if not isinstance(evt, dict):
-                print(line, flush=True)
-                continue
-
-            if args.harness in ("claude", "agy"):
-                final_sent = handle_claude_or_agy(evt, emit) or final_sent
-            elif args.harness == "codex":
-                final_sent = handle_codex(evt, emit) or final_sent
-            elif args.harness == "opencode":
-                final_sent = handle_opencode(evt, emit) or final_sent
-            else:
-                msg = first_summary(evt, ("msg", "message", "text", "status", "type"))
-                print(line, flush=True)
-                if msg:
-                    emit("working", msg)
+            if log:
+                log.write(raw)
+                log.flush()
+            for state, message, kind in parse_line(args.harness, raw):
+                # Only the emitter may write terminal controls.
+                display = "\n".join(CONTROLS.sub(" ", part) for part in message.split("\n"))
+                if display.strip():
+                    chunk = args.harness == "deepseek" and raw.lstrip().startswith("data:") and state == "working"
+                    print(display, end="" if chunk else "\n", flush=True)
+                if last == "error" or (last == state == "done"):
+                    continue
+                if state == "working" and not display.strip():
+                    continue
+                emit(state, display.strip().partition("\n")[0] or state, kind)
+                last = state
     finally:
-        if not final_sent:
-            emit("done", f"{args.harness} stream ended")
-        if log_fh:
-            log_fh.close()
-    return 0
+        if log:
+            log.close()
+    if last == "working":
+        emit("done", f"{args.harness} stream ended")
+    return int(last == "error")
 
 
 if __name__ == "__main__":
