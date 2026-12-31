@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Live multi-backend agent oversight board joining Rex, herdr-core (hc), and beads-q."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+
+def run_json(cmd: list[str]) -> Any:
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        return None
+    try:
+        return json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return None
+
+
+def rex_rows(session: str, host: str | None) -> tuple[list[tuple[str, str, str, str, str]], int]:
+    if not shutil.which("rex"):
+        return [], 0
+    prefix = ["rex", "-S", host] if host else ["rex"]
+    insp = run_json([*prefix, "session", "inspect", session, "--json"])
+    if not insp:
+        return [], 0
+    rows = []
+    active = 0
+    for win in insp.get("windows", []):
+        wlabel = win.get("label", "?")
+        if wlabel.lower() == "board":
+            continue
+        for layer in win.get("layers", []):
+            for blk in layer.get("blocks", []):
+                bid = blk["block_id"]
+                ps = run_json([*prefix, "block", "call", "-s", session, "-b", bid, "program_status"])
+                proc = run_json([*prefix, "block", "call", "-s", session, "-b", bid, "process"])
+                records = (ps or {}).get("records", [])
+                ex = (proc or {}).get("last_exit")
+                if records:
+                    rec = records[-1]
+                    state = str(rec.get("state", "?"))
+                    app = str(rec.get("effective_app") or rec.get("app") or "-")
+                    msg = str(rec.get("msg") or rec.get("title") or "")
+                    if state == "working" and ex is None:
+                        active += 1
+                else:
+                    if ex is not None:
+                        state = f"exit:{ex.get('exit_code')}"
+                    else:
+                        state = "running"
+                        active += 1
+                    app = "-"
+                    msg = "(no OSC 7501)"
+                rows.append((wlabel, bid[-6:], state, app, msg))
+    return rows, active
+
+
+def hc_summary() -> list[str]:
+    if not shutil.which("hc"):
+        return []
+    res = subprocess.run(["hc", "ls", "--table"], capture_output=True, text=True)
+    if res.returncode != 0:
+        return []
+    lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
+    return lines
+
+
+def load_beads(jsonl: Path) -> list[dict[str, Any]]:
+    if not jsonl.exists():
+        return []
+    out = []
+    for raw in jsonl.read_text(encoding="utf-8").splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            out.append(json.loads(raw))
+        except json.JSONDecodeError:
+            pass
+    order = {"in_progress": 0, "open": 1, "blocked": 2, "deferred": 3, "closed": 4}
+    out.sort(key=lambda b: (order.get(b.get("status", "open"), 9), b.get("priority", 2), b.get("title", "")))
+    return out
+
+
+def render(args: argparse.Namespace) -> None:
+    rows, active = rex_rows(args.session, args.host) if args.session else ([], 0)
+    hc_lines = hc_summary() if args.include_hc else []
+    jsonl = Path(args.jsonl) if args.jsonl else Path(os.path.expanduser(f"~/flakes-worktrees/{args.repo}/beads/.beads/issues.jsonl"))
+    beads = load_beads(jsonl) if args.repo or args.jsonl else []
+
+    if not args.once:
+        sys.stdout.write("\x1b[2J\x1b[H")
+    banner = f"ACTIVE WORKERS: {active}" if active else "IDLE (0 active Rex workers)"
+    print(f"=== agent-fleet-ops Board · {time.strftime('%H:%M:%S')} · {banner} ===")
+    if args.session:
+        host_tag = f" on {args.host}" if args.host else ""
+        print(f"\nREX SESSION ({args.session}{host_tag}):")
+        print(f"  {'TAB':<16} {'BLOCK':<8} {'STATE':<10} {'APP':<10} {'CURRENT STEP (OSC 7501)'}")
+        print("  " + "-" * 86)
+        if rows:
+            for wlabel, short_bid, state, app, msg in rows:
+                print(f"  {wlabel:<16} {short_bid:<8} {state:<10} {app:<10} {msg[:44]}")
+        else:
+            print("  (no worker tabs open)")
+
+    if hc_lines:
+        print("\nHERDR-CORE (hc ls):")
+        for ln in hc_lines[:15]:
+            print(f"  {ln}")
+
+    if beads:
+        print(f"\nBEADS-Q QUEUE ({jsonl}):")
+        print(f"  {'BEAD':<10} {'STATUS':<12} {'OWNER':<10} {'TASK'}")
+        print("  " + "-" * 86)
+        for b in beads:
+            print(
+                f"  {str(b.get('id', '?')):<10} {str(b.get('status', '?')):<12} "
+                f"{str(b.get('assignee') or '-'):<10} {str(b.get('title', ''))[:52]}"
+            )
+    sys.stdout.flush()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--session", default=None, help="Rex session label or ID")
+    parser.add_argument("--host", default=None, help="Optional Rex host label (-S)")
+    parser.add_argument("--repo", default=None, help="Repo name under ~/flakes-worktrees/<repo>/beads")
+    parser.add_argument("--jsonl", default=None, help="Explicit path to .beads/issues.jsonl")
+    parser.add_argument("--include-hc", action="store_true", help="Also display herdr-core (hc ls) terminals")
+    parser.add_argument("--interval", type=float, default=5.0, help="Refresh interval in seconds")
+    parser.add_argument("--once", action="store_true", help="Render once and exit")
+    args = parser.parse_args()
+
+    if args.once:
+        render(args)
+        return 0
+    while True:
+        render(args)
+        time.sleep(args.interval)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

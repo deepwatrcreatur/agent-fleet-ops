@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Translate headless coding-agent JSON/text streams into live output + native OSC 7501.
+
+Supports: claude, codex, agy, opencode, copilot, deepseek, generic.
+Works identically in Rex, herdr-core (hc), rexboard, and any OSC 7501 terminal.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import sys
+from typing import Any
+
+
+def b64_clean(text: str, max_len: int = 120) -> str:
+    clean = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", text).strip()
+    if len(clean) > max_len:
+        clean = clean[: max_len - 3] + "..."
+    return base64.b64encode(clean.encode("utf-8")).decode("ascii")
+
+
+def emit_osc7501(
+    state: str,
+    msg: str,
+    *,
+    record_id: str,
+    app: str,
+    title: str,
+    kind: str | None = None,
+    progress: int | None = None,
+) -> None:
+    pairs = [
+        f"state={state}",
+        f"app={app}",
+        f"id={record_id}",
+        f"title={b64_clean(title, 60)}",
+        f"msg={b64_clean(msg, 120)}",
+    ]
+    if kind:
+        pairs.append(f"kind={kind}")
+    if progress is not None and 0 <= progress <= 100:
+        pairs.append(f"progress={progress}")
+    sys.stdout.write(f"\x1b]7501;{':'.join(pairs)}\x1b\\")
+    sys.stdout.flush()
+
+
+def first_summary(obj: dict[str, Any], keys: tuple[str, ...]) -> str:
+    for k in keys:
+        if k in obj and obj[k] is not None:
+            val = str(obj[k]).strip()
+            if val:
+                return val if len(val) <= 100 else val[:97] + "..."
+    return ""
+
+
+def handle_claude_or_agy(evt: dict[str, Any], emit) -> bool:
+    etype = evt.get("type")
+    if etype == "system" and evt.get("subtype") == "init":
+        model = evt.get("model", "agent")
+        sid = str(evt.get("session_id", ""))
+        print(f"[init] model={model} session={sid}", flush=True)
+        emit("working", f"Initialized {model} ({sid[:8]})")
+        return False
+    if etype == "assistant":
+        msg = evt.get("message", {})
+        for block in msg.get("content", []):
+            btype = block.get("type")
+            if btype == "text":
+                text = str(block.get("text", "")).strip()
+                if text:
+                    print(f"\n{text}\n", flush=True)
+                    emit("working", text.splitlines()[0])
+            elif btype == "tool_use":
+                name = str(block.get("name", "tool"))
+                inp = block.get("input", {})
+                summary = (
+                    first_summary(inp, ("file_path", "path", "pattern", "command", "description"))
+                    if isinstance(inp, dict)
+                    else ""
+                )
+                print(f"[tool] {name}: {summary}", flush=True)
+                emit("working", f"{name}: {summary}" if summary else name)
+        return False
+    if etype == "result":
+        sub = str(evt.get("subtype", "done"))
+        is_err = bool(evt.get("is_error")) or sub not in ("success", "done")
+        parts = []
+        if evt.get("duration_ms") is not None:
+            parts.append(f"{evt['duration_ms'] / 1000:.1f}s")
+        if evt.get("total_cost_usd") is not None:
+            parts.append(f"${evt['total_cost_usd']:.4f}")
+        summary = f"{sub} ({' '.join(parts)})" if parts else sub
+        print(f"\n[done] {summary}", flush=True)
+        if evt.get("result"):
+            print(evt["result"], flush=True)
+        emit("error" if is_err else "done", summary)
+        return True
+    return False
+
+
+def handle_codex(evt: dict[str, Any], emit) -> bool:
+    etype = str(evt.get("type", ""))
+    if etype == "thread.started":
+        tid = str(evt.get("thread_id", ""))
+        print(f"[codex thread] {tid}", flush=True)
+        emit("working", f"Thread {tid[:8]} started")
+        return False
+    if etype in ("item.started", "item.completed"):
+        item = evt.get("item", {})
+        itype = item.get("type", "")
+        if itype == "command_execution":
+            cmd = str(item.get("command", ""))
+            if etype == "item.started":
+                print(f"[cmd] {cmd}", flush=True)
+                emit("working", f"cmd: {cmd}")
+            elif item.get("exit_code") not in (None, 0):
+                print(f"[cmd exit={item.get('exit_code')}] {cmd}", flush=True)
+        elif itype == "agent_message" and etype == "item.completed":
+            text = str(item.get("text", "")).strip()
+            if text:
+                print(f"\n{text}\n", flush=True)
+                emit("working", text.splitlines()[0])
+        elif itype == "reasoning" and etype == "item.completed":
+            text = str(item.get("text", "")).strip()
+            if text:
+                first = text.splitlines()[0]
+                print(f"[think] {first}", flush=True)
+                emit("working", first)
+        elif itype == "file_change" and etype == "item.completed":
+            paths = ", ".join(c.get("path", "") for c in item.get("changes", [])[:3])
+            print(f"[edit] {paths}", flush=True)
+            emit("working", f"edited: {paths}")
+        return False
+    if etype == "turn.completed":
+        out_tok = (evt.get("usage") or {}).get("output_tokens")
+        msg = f"Completed (output_tokens={out_tok})" if out_tok is not None else "Turn completed"
+        print(f"[codex done] {msg}", flush=True)
+        emit("done", msg)
+        return True
+    if etype in ("turn.failed", "error"):
+        err = (evt.get("error") or {}).get("message") or evt.get("message") or "Codex error"
+        print(f"[codex error] {err}", flush=True)
+        emit("error", str(err))
+        return True
+    return False
+
+
+def handle_opencode(evt: dict[str, Any], emit) -> bool:
+    etype = str(evt.get("type", ""))
+    part = evt.get("part") if isinstance(evt.get("part"), dict) else {}
+    if etype == "text" or part.get("type") == "text":
+        text = str(part.get("text") or evt.get("text") or "").strip()
+        if text:
+            print(text, flush=True)
+            emit("working", text.splitlines()[0])
+        return False
+    if etype == "tool_use" or part.get("type") == "tool":
+        tool = str(part.get("tool") or evt.get("tool") or "tool")
+        state = part.get("state") if isinstance(part.get("state"), dict) else {}
+        title = str(state.get("title") or state.get("status") or tool)
+        print(f"[tool] {tool}: {title}", flush=True)
+        emit("working", f"{tool}: {title}")
+        return False
+    if etype in ("step_finish", "session.idle"):
+        reason = str(part.get("reason") or etype)
+        print(f"[opencode] {reason}", flush=True)
+        if reason in ("stop", "end_turn", "session.idle"):
+            emit("done", f"Completed ({reason})")
+            return True
+    if etype == "error":
+        msg = str((evt.get("error") or {}).get("message") or evt.get("message") or "OpenCode error")
+        print(f"[opencode error] {msg}", flush=True)
+        emit("error", msg)
+        return True
+    return False
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--harness",
+        choices=("claude", "codex", "agy", "opencode", "copilot", "deepseek", "generic"),
+        default=os.environ.get("AFO_HARNESS", "generic"),
+    )
+    parser.add_argument("--id", dest="record_id", default=os.environ.get("AFO_STATUS_ID", "afo/worker"))
+    parser.add_argument("--title", default=os.environ.get("AFO_STATUS_TITLE", "Agent Worker"))
+    parser.add_argument("--app", default=None, help="OSC 7501 app name (defaults to --harness)")
+    parser.add_argument("--log", default=None, help="Optional path to tee raw stdin stream")
+    args = parser.parse_args()
+
+    app = args.app or args.harness
+    log_fh = open(args.log, "w", encoding="utf-8") if args.log else None
+
+    def emit(state: str, msg: str, kind: str | None = None) -> None:
+        emit_osc7501(state, msg, record_id=args.record_id, app=app, title=args.title, kind=kind)
+
+    emit("working", f"Starting {args.harness} worker")
+    final_sent = False
+    try:
+        for raw in sys.stdin:
+            if log_fh:
+                log_fh.write(raw)
+                log_fh.flush()
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                evt = json.loads(line)
+            except json.JSONDecodeError:
+                print(line, flush=True)
+                if args.harness in ("copilot", "deepseek", "generic"):
+                    emit("working", line)
+                continue
+
+            if not isinstance(evt, dict):
+                print(line, flush=True)
+                continue
+
+            if args.harness in ("claude", "agy"):
+                final_sent = handle_claude_or_agy(evt, emit) or final_sent
+            elif args.harness == "codex":
+                final_sent = handle_codex(evt, emit) or final_sent
+            elif args.harness == "opencode":
+                final_sent = handle_opencode(evt, emit) or final_sent
+            else:
+                msg = first_summary(evt, ("msg", "message", "text", "status", "type"))
+                print(line, flush=True)
+                if msg:
+                    emit("working", msg)
+    finally:
+        if not final_sent:
+            emit("done", f"{args.harness} stream ended")
+        if log_fh:
+            log_fh.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
