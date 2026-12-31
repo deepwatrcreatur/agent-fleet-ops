@@ -9,252 +9,19 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
-import os
-import shutil
-import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
-HC_TIMEOUT = 15
-HC_STATE_URGENCY = {"blocked": 0, "error": 1, "working": 2, "done": 3, "idle": 4}
+# The afo package sits beside bin/ in a checkout, and in lib/python when installed.
+_root = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(p) for p in (_root, _root / "lib/python") if (p / "afo/__init__.py").is_file()]
 
-
-def run_json(cmd: list[str]) -> Any:
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        return None
-    try:
-        return json.loads(res.stdout)
-    except json.JSONDecodeError:
-        return None
-
-
-def format_age(iso_ts: str | None) -> str:
-    if not iso_ts:
-        return "-"
-    try:
-        # Handle Go/RFC3339 fractional nanoseconds by trimming >6 fractional digits
-        cleaned = iso_ts.replace("Z", "+00:00")
-        if "." in cleaned:
-            head, tail = cleaned.split(".", 1)
-            tz_idx = max(tail.find("+"), tail.find("-"))
-            if tz_idx != -1:
-                frac, tz = tail[:tz_idx], tail[tz_idx:]
-                cleaned = f"{head}.{frac[:6]}{tz}"
-        parsed = dt.datetime.fromisoformat(cleaned)
-        delta = max(0, int((dt.datetime.now(dt.timezone.utc) - parsed.astimezone(dt.timezone.utc)).total_seconds()))
-        if delta < 60:
-            return f"{delta}s"
-        if delta < 3600:
-            return f"{delta // 60}m{delta % 60:02d}s"
-        return f"{delta // 3600}h{(delta % 3600) // 60:02d}m"
-    except ValueError:
-        return "-"
-
-
-def collect_rex_session(session: str, host: str | None) -> dict[str, Any]:
-    out: dict[str, Any] = {"session": session, "host": host or "local", "workers": [], "error": None}
-    if not shutil.which("rex"):
-        out["error"] = "rex not in PATH"
-        return out
-    prefix = ["rex", "-S", host] if host else ["rex"]
-    insp = run_json([*prefix, "session", "inspect", session, "--json"])
-    if not insp:
-        out["error"] = f"session {session!r} not found"
-        return out
-    out["session_id"] = insp.get("session_id")
-    out["label"] = insp.get("label") or session
-    for win in insp.get("windows", []):
-        wlabel = win.get("label", "?")
-        if wlabel.lower() == "board":
-            continue
-        for layer in win.get("layers", []):
-            for blk in layer.get("blocks", []):
-                bid = blk["block_id"]
-                ps = run_json([*prefix, "block", "call", "-s", session, "-b", bid, "program_status"])
-                proc = run_json([*prefix, "block", "call", "-s", session, "-b", bid, "process"])
-                records = (ps or {}).get("records", [])
-                ex = (proc or {}).get("last_exit")
-                if records:
-                    rec = records[-1]
-                    state = str(rec.get("state", "?"))
-                    kind = rec.get("kind")
-                    app = str(rec.get("effective_app") or rec.get("app") or "-")
-                    msg = str(rec.get("msg") or rec.get("title") or "")
-                    updated_at = rec.get("updated_at")
-                    record_id = rec.get("id")
-                    running = ex is None and state in ("working", "blocked")
-                else:
-                    kind = None
-                    updated_at = None
-                    record_id = None
-                    if ex is not None:
-                        state = f"exit:{ex.get('exit_code')}"
-                        running = False
-                    else:
-                        state = "running"
-                        running = True
-                    app = "-"
-                    msg = "(no OSC 7501)"
-                out["workers"].append(
-                    {
-                        "tab": wlabel,
-                        "block_id": bid,
-                        "short_id": bid[-6:],
-                        "record_id": record_id,
-                        "state": state,
-                        "kind": kind,
-                        "app": app,
-                        "msg": msg,
-                        "updated_at": updated_at,
-                        "age": format_age(updated_at),
-                        "running": running,
-                        "exit_code": ex.get("exit_code") if isinstance(ex, dict) else None,
-                    }
-                )
-    return out
-
-
-def run_hc(*argv: str) -> tuple[str | None, str | None]:
-    """Run an hc query; returns (stdout, error)."""
-    try:
-        res = subprocess.run(["hc", *argv], capture_output=True, text=True, timeout=HC_TIMEOUT)
-    except FileNotFoundError:
-        return None, "hc not in PATH"
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return None, f"hc {argv[0]}: {exc}"
-    if res.returncode != 0:
-        return None, f"hc {argv[0]}: {res.stderr.strip() or f'exit {res.returncode}'}"
-    return res.stdout, None
-
-
-def run_hc_json(*argv: str) -> tuple[dict[str, Any] | None, str | None]:
-    out, error = run_hc(*argv, "--json")
-    if out is None:
-        return None, error
-    try:
-        obj = json.loads(out)
-    except json.JSONDecodeError:
-        obj = None
-    return (obj, None) if isinstance(obj, dict) else (None, f"hc {argv[0]}: unexpected output")
-
-
-def ms_to_iso(ms: Any) -> str | None:
-    if not isinstance(ms, (int, float)):
-        return None
-    return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).isoformat()
-
-
-def parse_hc_terminal(term: dict[str, Any]) -> dict[str, Any]:
-    """Map an `hc get` (or compact `hc ls`) terminal, whose null fields may be absent, to a worker."""
-    address = str(term.get("address", "?"))
-    labels = term.get("labels") or {}
-    finished = term.get("state") == "finished"
-    exit_code = term.get("exit_code")
-    reason = term.get("reason")
-
-    # The root record is the program's own status. Programs that only report records with
-    # ids have no root; show the one most in need of attention.
-    record: dict[str, Any] = {}
-    record_id = None
-    root = term.get("status")
-    if isinstance(root, dict):
-        record = root
-    elif isinstance(root, str):  # compact `hc ls` carries only the state word
-        record = {"state": root}
-    elif term.get("records"):
-        record_id, record = min(
-            term["records"].items(), key=lambda kv: HC_STATE_URGENCY.get(kv[1].get("state"), len(HC_STATE_URGENCY))
-        )
-
-    if finished:
-        state = f"exit:{exit_code}" if exit_code is not None else str(reason or "finished")
-        updated_at = ms_to_iso(term.get("finished_ms"))
-        msg = str(record.get("msg") or f"finished ({reason or 'exited'})")
-    else:
-        state = str(record.get("state") or "running")
-        updated_at = ms_to_iso(term.get("status_ms"))
-        msg = str(record.get("msg") or record.get("title") or ("" if record else "(no OSC 7501)"))
-
-    # A deliberate `hc kill` is not a failure, and only labelled terminals are fleet workers
-    # whose exit code should raise an alert.
-    is_worker = bool(labels.get("bead") or labels.get("harness"))
-    failed = finished and is_worker and exit_code != 0 and reason != "killed"
-    return {
-        "backend": "hc",
-        "id": address,
-        "tab": str(term.get("name") or address),
-        "host": address.rpartition("/")[0] or "local",
-        "bead": labels.get("bead"),
-        "repo": labels.get("repo"),
-        "harness": labels.get("harness"),
-        "labels": labels,
-        "cwd": term.get("cwd"),
-        "record_id": record_id,
-        "state": state,
-        "kind": record.get("kind"),
-        "progress": record.get("progress"),
-        "app": str(record.get("app") or term.get("agent") or "-"),
-        "msg": msg,
-        "updated_at": updated_at,
-        "age": format_age(updated_at),
-        "running": not finished and state in ("working", "blocked", "running"),
-        "finished": finished,
-        "exit_code": exit_code,
-        "reason": reason,
-        "needs_attention": failed or (not finished and state in ("blocked", "error")),
-    }
-
-
-def collect_hc() -> tuple[list[dict[str, Any]], str | None]:
-    listing, error = run_hc_json("ls", "--all")
-    if listing is None:
-        return [], error
-    workers = []
-    for term in listing.get("terminals") or []:
-        # `hc ls` omits labels, messages and timestamps. A terminal removed since the
-        # listing, or on an unreachable machine, falls back to its compact entry.
-        detail, _ = run_hc_json("get", str(term.get("address")))
-        workers.append(parse_hc_terminal({**term, **(detail or {})}))
-    return workers, None
-
-
-def collect_hc_lines() -> list[str]:
-    out, _ = run_hc("ls", "--table")
-    return [ln for ln in (out or "").splitlines() if ln.strip()]
-
-
-def collect_beads(repo: str | None, jsonl_path: str | None) -> dict[str, Any]:
-    path = Path(jsonl_path) if jsonl_path else Path(os.path.expanduser(f"~/flakes-worktrees/{repo}/beads/.beads/issues.jsonl"))
-    out: dict[str, Any] = {"repo": repo or path.parent.parent.name, "path": str(path), "beads": []}
-    if not path.exists():
-        return out
-    items: list[dict[str, Any]] = []
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        raw = raw.strip()
-        if not raw:
-            continue
-        try:
-            obj = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        items.append(
-            {
-                "id": obj.get("id"),
-                "title": obj.get("title"),
-                "status": obj.get("status", "open"),
-                "priority": obj.get("priority", 2),
-                "assignee": obj.get("assignee"),
-                "external_ref": obj.get("external_ref"),
-                "labels": obj.get("labels") or [],
-            }
-        )
-    order = {"in_progress": 0, "blocked": 1, "open": 2, "deferred": 3, "closed": 4}
-    items.sort(key=lambda b: (order.get(str(b["status"]), 9), int(b["priority"]), str(b["title"])))
-    out["beads"] = items
-    return out
+from afo.backends.beads import collect_beads
+from afo.backends.herdr import collect_hc, collect_hc_lines
+from afo.backends.rex import collect_rex_session
+from afo.render import COLOR_MODES, color_agent, color_state, pad_styled, style, terminal_width, use_color
 
 
 def build_snapshot(args: argparse.Namespace) -> dict[str, Any]:
@@ -287,53 +54,10 @@ def build_snapshot(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def use_color(mode: str) -> bool:
-    if mode == "always":
-        return True
-    if mode == "never" or os.environ.get("NO_COLOR") is not None:
-        return False
-    return sys.stdout.isatty()
-
-
-def style(text: str, code: str, enabled: bool) -> str:
-    return f"\x1b[{code}m{text}\x1b[0m" if enabled else text
-
-
-def color_state(state: str, enabled: bool) -> str:
-    s = state.lower()
-    if s in ("blocked", "error") or (s.startswith("exit:") and s != "exit:0"):
-        return style(state, "1;31", enabled)
-    if s in ("working", "in_progress", "running"):
-        return style(state, "1;33", enabled)
-    if s in ("done", "closed", "exit:0"):
-        return style(state, "32", enabled)
-    if s == "open":
-        return style(state, "36", enabled)
-    return style(state, "2", enabled)
-
-
-def color_agent(name: str, enabled: bool) -> str:
-    n = name.lower()
-    if "claude" in n:
-        return style(name, "35", enabled)
-    if "codex" in n:
-        return style(name, "34", enabled)
-    if "agy" in n:
-        return style(name, "36", enabled)
-    if "opencode" in n:
-        return style(name, "32", enabled)
-    return name
-
-
-def pad_styled(raw: str, width: int, styled: str) -> str:
-    pad = max(0, width - len(raw))
-    return styled + (" " * pad)
-
-
 def render_text(snap: dict[str, Any], clear: bool, color: bool = False, include_hc: bool = False) -> None:
     if clear:
         sys.stdout.write("\x1b[2J\x1b[H")
-    term_w = max(60, min(110, shutil.get_terminal_size((94, 24)).columns))
+    term_w = terminal_width()
     rule = style("  " + "-" * (term_w - 2), "2", color)
     now = time.strftime("%H:%M:%S")
     active = snap["active_workers"]
@@ -413,7 +137,7 @@ def main() -> int:
     parser.add_argument("--repo", action="append", help="Repo name under ~/flakes-worktrees/<repo>/beads (repeatable)")
     parser.add_argument("--jsonl", default=None, help="Explicit path to .beads/issues.jsonl")
     parser.add_argument("--include-hc", action="store_true", help="Include herdr-core (hc) terminals")
-    parser.add_argument("--color", choices=("auto", "always", "never"), default="auto", help="ANSI colorization mode")
+    parser.add_argument("--color", choices=COLOR_MODES, default="auto", help="ANSI colorization mode")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON snapshot once and exit")
     parser.add_argument("--interval", type=float, default=5.0, help="Refresh interval in seconds")
     parser.add_argument("--once", action="store_true", help="Render once and exit")

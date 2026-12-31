@@ -19,9 +19,10 @@
             pname = "agent-fleet-ops";
             version = "0.1.0";
             src = ./.;
-            nativeBuildInputs = [ pkgs.makeWrapper ];
             installPhase = ''
-              mkdir -p $out/bin $out/share/grc
+              mkdir -p $out/bin $out/lib/python $out/share/grc
+              # bin/afo-* look for the package in ../lib/python.
+              cp -r afo $out/lib/python/afo
               cp bin/afo-osc7501-stream $out/bin/afo-osc7501-stream
               cp bin/afo-board $out/bin/afo-board
               cp bin/afo-run $out/bin/afo-run
@@ -54,6 +55,17 @@
             python3 -B -m unittest tests/test_osc7501_stream.py -v
             touch $out
           '';
+          components = pkgs.runCommand "afo-component-tests" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+            cd ${./.}
+            python3 -B -m unittest tests/test_components.py -v
+            touch $out
+          '';
+          # The installed tools must find the afo package on their own.
+          installed = pkgs.runCommand "afo-installed-tools" { } ''
+            cd ${self.packages.${system}.default}/bin
+            for tool in afo-osc7501-stream afo-board afo-run; do ./$tool --help; done
+            touch $out
+          '';
           syntax = pkgs.runCommand "afo-python-syntax" { nativeBuildInputs = [ pkgs.python3 ]; } ''
             export PYTHONPYCACHEPREFIX="$TMPDIR/pycache"
             python3 -m py_compile \
@@ -61,12 +73,14 @@
               ${./bin/afo-board} \
               ${./bin/afo-run} \
               ${./scripts/render_queue.py} \
-              ${./scripts/sync_beads_to_github.py}
+              ${./scripts/sync_beads_to_github.py} \
+              ${./afo}/*.py ${./afo/backends}/*.py
             touch $out
           '';
           # Copies the tree so the scripts' shebangs can be patched for the sandbox.
           herdr-backend = pkgs.runCommand "afo-herdr-backend-tests" { nativeBuildInputs = [ pkgs.python3 pkgs.git ]; } ''
             cp -r ${./bin} bin
+            cp -r ${./afo} afo
             cp -r ${./tests} tests
             chmod -R u+w bin tests
             patchShebangs bin
