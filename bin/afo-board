@@ -287,61 +287,122 @@ def build_snapshot(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def render_text(snap: dict[str, Any], clear: bool) -> None:
+def use_color(mode: str) -> bool:
+    if mode == "always":
+        return True
+    if mode == "never" or os.environ.get("NO_COLOR") is not None:
+        return False
+    return sys.stdout.isatty()
+
+
+def style(text: str, code: str, enabled: bool) -> str:
+    return f"\x1b[{code}m{text}\x1b[0m" if enabled else text
+
+
+def color_state(state: str, enabled: bool) -> str:
+    s = state.lower()
+    if s in ("blocked", "error") or (s.startswith("exit:") and s != "exit:0"):
+        return style(state, "1;31", enabled)
+    if s in ("working", "in_progress", "running"):
+        return style(state, "1;33", enabled)
+    if s in ("done", "closed", "exit:0"):
+        return style(state, "32", enabled)
+    if s == "open":
+        return style(state, "36", enabled)
+    return style(state, "2", enabled)
+
+
+def color_agent(name: str, enabled: bool) -> str:
+    n = name.lower()
+    if "claude" in n:
+        return style(name, "35", enabled)
+    if "codex" in n:
+        return style(name, "34", enabled)
+    if "agy" in n:
+        return style(name, "36", enabled)
+    if "opencode" in n:
+        return style(name, "32", enabled)
+    return name
+
+
+def pad_styled(raw: str, width: int, styled: str) -> str:
+    pad = max(0, width - len(raw))
+    return styled + (" " * pad)
+
+
+def render_text(snap: dict[str, Any], clear: bool, color: bool = False, include_hc: bool = False) -> None:
     if clear:
         sys.stdout.write("\x1b[2J\x1b[H")
+    term_w = max(60, min(110, shutil.get_terminal_size((94, 24)).columns))
+    rule = style("  " + "-" * (term_w - 2), "2", color)
     now = time.strftime("%H:%M:%S")
     active = snap["active_workers"]
-    banner = f"ACTIVE: {active}" if active else "IDLE (0 active)"
+    active_str = style(f"ACTIVE: {active}", "1;32", color) if active else style("IDLE (0 active)", "2", color)
+    banner = active_str
     if snap["attention"]:
-        banner += f" · ATTENTION: {len(snap['attention'])}"
-    print(f"=== agent-fleet-ops Board · {now} · {banner} ===")
+        banner += " · " + style(f"ATTENTION: {len(snap['attention'])}", "1;31", color)
+    print(f"{style('=== agent-fleet-ops Board', '1;36', color)} · {style(now, '2', color)} · {banner} ===")
 
     if snap["attention"]:
-        print("\n!! ATTENTION REQUIRED:")
+        print("\n" + style("!! ATTENTION REQUIRED:", "1;31", color))
         for a in snap["attention"]:
             kind = f" ({a['kind']})" if a.get("kind") else ""
-            print(f"  [{a['session']}/{a['tab']}] {a['state']}{kind} · {a['age']} · {a['msg']}")
+            print(
+                f"  [{a['session']}/{a['tab']}] {color_state(a['state'], color)}{kind} "
+                f"· {style(a['age'], '2', color)} · {a['msg']}"
+            )
 
+    msg_w = max(20, term_w - 58)
     for s in snap["rex_sessions"]:
         tag = f"{s.get('label', s['session'])} ({s['host']})"
-        print(f"\nREX · {tag}:")
+        print("\n" + style(f"REX · {tag}:", "1;34", color))
         if s.get("error"):
             print(f"  ({s['error']})")
             continue
-        print(f"  {'TAB':<16} {'BLOCK':<8} {'STATE':<10} {'AGE':<7} {'APP':<9} {'CURRENT STEP (OSC 7501)'}")
-        print("  " + "-" * 90)
+        print(style(f"  {'TAB':<16} {'BLOCK':<8} {'STATE':<10} {'AGE':<7} {'APP':<9} {'CURRENT STEP (OSC 7501)'}", "2", color))
+        print(rule)
         if not s["workers"]:
-            print("  (no worker tabs open)")
+            print(style("  (no worker tabs open)", "2", color))
         for w in s["workers"]:
-            print(
-                f"  {w['tab']:<16} {w['short_id']:<8} {w['state']:<10} "
-                f"{w['age']:<7} {w['app']:<9} {w['msg'][:40]}"
-            )
+            st = pad_styled(w["state"], 10, color_state(w["state"], color))
+            app = pad_styled(w["app"], 9, color_agent(w["app"], color))
+            age = pad_styled(w["age"], 7, style(w["age"], "2", color))
+            sid = pad_styled(w["short_id"], 8, style(w["short_id"], "2", color))
+            print(f"  {w['tab']:<16} {sid} {st} {age} {app} {w['msg'][:msg_w]}")
 
     if snap["herdr_error"]:
-        print(f"\nHERDR-CORE (hc):\n  ({snap['herdr_error']})")
+        print("\n" + style("HERDR-CORE (hc):", "1;35", color) + f"\n  ({snap['herdr_error']})")
     elif snap["herdr_workers"]:
-        print("\nHERDR-CORE (hc):")
-        print(f"  {'NAME':<20} {'ID':<8} {'BEAD':<10} {'STATE':<10} {'AGE':<7} {'APP':<9} {'CURRENT STEP (OSC 7501)'}")
-        print("  " + "-" * 90)
+        print("\n" + style("HERDR-CORE (hc):", "1;35", color))
+        print(style(f"  {'NAME':<20} {'ID':<8} {'BEAD':<10} {'STATE':<10} {'AGE':<7} {'APP':<9} {'CURRENT STEP (OSC 7501)'}", "2", color))
+        print(rule)
+        hc_msg_w = max(16, term_w - 72)
         for w in snap["herdr_workers"]:
+            st = pad_styled(w["state"], 10, color_state(w["state"], color))
+            app = pad_styled(w["app"], 9, color_agent(w["app"], color))
+            age = pad_styled(w["age"], 7, style(w["age"], "2", color))
             print(
-                f"  {w['tab']:<20} {w['id']:<8} {str(w['bead'] or '-'):<10} {w['state']:<10} "
-                f"{w['age']:<7} {w['app']:<9} {w['msg'][:40]}"
+                f"  {w['tab']:<20} {w['id']:<8} {str(w['bead'] or '-'):<10} {st} "
+                f"{age} {app} {w['msg'][:hc_msg_w]}"
             )
+    elif include_hc:
+        print("\n" + style("HERDR-CORE (hc):", "1;35", color) + " " + style("0 active terminals", "2", color))
 
+    task_w = max(24, term_w - 38)
     for q in snap["beads_queues"]:
-        print(f"\nBEADS-Q · {q['repo']}:")
-        print(f"  {'BEAD':<10} {'STATUS':<12} {'OWNER':<10} {'TASK'}")
-        print("  " + "-" * 90)
+        print("\n" + style(f"BEADS-Q · {q['repo']}:", "1;36", color))
+        print(style(f"  {'BEAD':<10} {'STATUS':<12} {'OWNER':<10} {'TASK'}", "2", color))
+        print(rule)
         if not q["beads"]:
-            print("  (no beads found in local cache)")
+            print(style("  (no beads found in local cache)", "2", color))
         for b in q["beads"]:
-            print(
-                f"  {str(b['id']):<10} {str(b['status']):<12} "
-                f"{str(b['assignee'] or '-'):<10} {str(b['title'])[:54]}"
-            )
+            st_raw = str(b["status"])
+            ow_raw = str(b["assignee"] or "-")
+            st = pad_styled(st_raw, 12, color_state(st_raw, color))
+            ow = pad_styled(ow_raw, 10, color_agent(ow_raw, color))
+            bid = pad_styled(str(b["id"]), 10, style(str(b["id"]), "1", color))
+            title = style(str(b["title"])[:task_w], "2", color) if st_raw == "closed" else str(b["title"])[:task_w]
+            print(f"  {bid} {st} {ow} {title}")
     sys.stdout.flush()
 
 
@@ -352,6 +413,7 @@ def main() -> int:
     parser.add_argument("--repo", action="append", help="Repo name under ~/flakes-worktrees/<repo>/beads (repeatable)")
     parser.add_argument("--jsonl", default=None, help="Explicit path to .beads/issues.jsonl")
     parser.add_argument("--include-hc", action="store_true", help="Include herdr-core (hc) terminals")
+    parser.add_argument("--color", choices=("auto", "always", "never"), default="auto", help="ANSI colorization mode")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON snapshot once and exit")
     parser.add_argument("--interval", type=float, default=5.0, help="Refresh interval in seconds")
     parser.add_argument("--once", action="store_true", help="Render once and exit")
@@ -360,11 +422,12 @@ def main() -> int:
     if args.json:
         print(json.dumps(build_snapshot(args), indent=2))
         return 0
+    color = use_color(args.color)
     if args.once:
-        render_text(build_snapshot(args), clear=False)
+        render_text(build_snapshot(args), clear=False, color=color, include_hc=args.include_hc)
         return 0
     while True:
-        render_text(build_snapshot(args), clear=True)
+        render_text(build_snapshot(args), clear=True, color=color, include_hc=args.include_hc)
         time.sleep(args.interval)
 
 

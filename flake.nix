@@ -21,12 +21,14 @@
             src = ./.;
             nativeBuildInputs = [ pkgs.makeWrapper ];
             installPhase = ''
-              mkdir -p $out/bin
+              mkdir -p $out/bin $out/share/grc
               cp bin/afo-osc7501-stream $out/bin/afo-osc7501-stream
               cp bin/afo-board $out/bin/afo-board
               cp bin/afo-run $out/bin/afo-run
               cp scripts/render_queue.py $out/bin/afo-render-queue
               cp scripts/sync_beads_to_github.py $out/bin/afo-sync-github
+              cp share/grc/conf.afo-board $out/share/grc/conf.afo-board
+              cp share/grc/conf.beads-q $out/share/grc/conf.beads-q
               chmod +x $out/bin/*
               for f in $out/bin/*; do
                 substituteInPlace "$f" --replace-fail "#!/usr/bin/env python3" "#!${python}/bin/python3"

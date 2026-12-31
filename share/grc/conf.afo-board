@@ -1,0 +1,46 @@
+# grc colorization rules for `afo-board --color=never`
+# Usage: afo-board --color=never --session darwinbox --repo darwinbox | grcat conf.afo-board
+
+# Top banner & section headers
+regexp=^===.*===$
+colours=bold cyan
+-
+regexp=^(REX|HERDR-CORE|BEADS-Q)\b.*$
+colours=bold blue
+-
+regexp=^!! ATTENTION REQUIRED:.*$
+colours=bold red
+-
+# States
+regexp=\b(blocked|error|exit:[1-9][0-9]*)\b
+colours=bold red
+-
+regexp=\b(working|in_progress|running)\b
+colours=bold yellow
+-
+regexp=\b(done|closed|exit:0)\b
+colours=green
+-
+regexp=\bopen\b
+colours=cyan
+-
+# Agent harnesses / actors
+regexp=\bclaude\b
+colours=magenta
+-
+regexp=\bcodex\b
+colours=blue
+-
+regexp=\bagy\b
+colours=cyan
+-
+regexp=\bopencode\b
+colours=green
+-
+# Bead IDs (e.g., dbox-33a, afo-6aj, router-k9d)
+regexp=\b[a-z]{2,8}-[a-z0-9]{3,8}(\.[0-9]+)?\b
+colours=bold white
+-
+# Dividers
+regexp=^\s+-{10,}$
+colours=dark white

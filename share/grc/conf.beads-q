@@ -1,0 +1,23 @@
+# grc colorization rules for `beads-q` output
+# Usage: beads-q list | grcat conf.beads-q
+
+regexp=\b(in_progress|◐)\b
+colours=bold yellow
+-
+regexp=\b(closed|✓)\b
+colours=green
+-
+regexp=\b(blocked|CLAIM_CONFLICT)\b
+colours=bold red
+-
+regexp=\[● P[01]\]
+colours=bold red
+-
+regexp=\[● P2\]
+colours=yellow
+-
+regexp=\[● P[34]\]
+colours=dark white
+-
+regexp=\b[a-z]{2,8}-[a-z0-9]{3,8}(\.[0-9]+)?\b
+colours=bold cyan
