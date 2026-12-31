@@ -24,6 +24,7 @@
               mkdir -p $out/bin
               cp bin/afo-osc7501-stream $out/bin/afo-osc7501-stream
               cp bin/afo-board $out/bin/afo-board
+              cp bin/afo-run $out/bin/afo-run
               cp scripts/render_queue.py $out/bin/afo-render-queue
               cp scripts/sync_beads_to_github.py $out/bin/afo-sync-github
               chmod +x $out/bin/*
@@ -48,7 +49,7 @@
           osc7501 = pkgs.runCommand "afo-osc7501-tests" { nativeBuildInputs = [ pkgs.python3 ]; } ''
             cd ${./.}
             test -f tests/test_osc7501_stream.py
-            python3 -B -m unittest discover -s tests -v
+            python3 -B -m unittest tests/test_osc7501_stream.py -v
             touch $out
           '';
           syntax = pkgs.runCommand "afo-python-syntax" { nativeBuildInputs = [ pkgs.python3 ]; } ''
@@ -56,8 +57,18 @@
             python3 -m py_compile \
               ${./bin/afo-osc7501-stream} \
               ${./bin/afo-board} \
+              ${./bin/afo-run} \
               ${./scripts/render_queue.py} \
               ${./scripts/sync_beads_to_github.py}
+            touch $out
+          '';
+          # Copies the tree so the scripts' shebangs can be patched for the sandbox.
+          herdr-backend = pkgs.runCommand "afo-herdr-backend-tests" { nativeBuildInputs = [ pkgs.python3 pkgs.git ]; } ''
+            cp -r ${./bin} bin
+            cp -r ${./tests} tests
+            chmod -R u+w bin tests
+            patchShebangs bin
+            python3 -m unittest tests/test_herdr_backend.py -v
             touch $out
           '';
         });

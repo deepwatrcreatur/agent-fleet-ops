@@ -120,7 +120,8 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(records[-1]["state"], "done")
 
     def test_invalid_fields(self):
-        for flag, value in [("--id", x) for x in ("", "a//b", "a:b", "é", "x" * 33,
+        # Empty --id "" is valid and emits the OSC 7501 root record (tested in test_herdr_backend.py).
+        for flag, value in [("--id", x) for x in ("a//b", "a:b", "é", "x" * 33,
                             "x/" * 8 + "x", "/".join(["a" * 32] * 4))] + [("--app", "a:b")]:
             proc = subprocess.run([sys.executable, str(SCRIPT), flag, value], input=b"", capture_output=True)
             self.assertEqual(proc.returncode, 2)
