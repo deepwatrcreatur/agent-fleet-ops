@@ -22,13 +22,15 @@ flowchart TD
 
 | Tool / Component | Purpose |
 | --- | --- |
-| `bin/afo-osc7501-stream` | Translates headless agent streams (`claude`, `codex`, `agy`, `opencode`, `generic`) into live human output + native **OSC 7501** (`Program Status Protocol`) records, lighting up Rex mobile/desktop badges, `vanducng/rexboard`, and `herdr-core` simultaneously. |
+| `bin/afo-osc7501-stream` | Translates headless agent streams (`claude`, `codex`, `agy`, `opencode`, `copilot`, `deepseek`, `generic`) into live human output + native **OSC 7501** (`Program Status Protocol`) records, lighting up Rex mobile/desktop badges, `vanducng/rexboard`, and `herdr-core` simultaneously. |
 | `bin/afo-board` | Repo-agnostic live oversight board joining Rex typed RPCs (`program_status`, `process`), optional `herdr-core` (`hc`) terminals, and your `beads-q` queue (`~/flakes-worktrees/<repo>/beads/.beads/issues.jsonl`). |
 | `scripts/render_queue.py` | Reusable one-way generator projecting `beads-queue:.beads/issues.jsonl` + linked PRs (`Bead: <id>`) into a static GitHub Pages Markdown table at build time (zero bot commits on `main`). |
 | `scripts/sync_beads_to_github.py` | Reusable `beads-queue` hygiene validator (duplicate IDs, dangling deps, cycles) + idempotent one-way status/gate label sync to mirrored GitHub Issues (`external_ref: gh-<N>`). |
 | `flake.nix` | Reproducible Nix packaging for Linux (`x86_64-linux`, `aarch64-linux`) and macOS (`x86_64-darwin`, `aarch64-darwin`). |
 
 ## Quickstart
+
+See [harness recipes and verification status](docs/harnesses.md) for model selection, stream formats, and limitations.
 
 ```sh
 # Pipe a headless Claude, Codex, agy, or OpenCode worker through native OSC 7501:
@@ -41,7 +43,7 @@ codex exec --json - < prompt.md \
 agy -p --output-format stream-json < prompt.md \
   | afo-osc7501-stream --harness agy --id myrepo/task-3 --title "Task 3 (agy)"
 
-opencode run --format json -m opencode/free-model "Inspect repo" \
+opencode run --format json -m "${MODEL:?Set MODEL to a listed provider/model}" "Inspect repo" \
   | afo-osc7501-stream --harness opencode --id myrepo/task-4 --title "Task 4 (OpenCode)"
 
 # Run the live Rex + herdr-core + beads-q board:
