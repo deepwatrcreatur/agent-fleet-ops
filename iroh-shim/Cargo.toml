@@ -1,0 +1,20 @@
+[package]
+name = "afo-iroh"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+description = "Standalone iroh QUIC transport shim for zero-Tailscale/zero-Cloudflare agent-fleet connectivity"
+license = "MIT"
+
+[[bin]]
+name = "afo-iroh"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+iroh = "1.7"
+iroh-tickets = "1.0"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
