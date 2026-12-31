@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""Live multi-backend agent oversight board joining Rex, herdr-core (hc), and beads-q."""
+"""Live multi-backend agent oversight board joining Rex, herdr-core (hc), and beads-q.
+
+Supports `--json` as the primary structured snapshot contract (for web UIs, T3 Code,
+or automation) and renders a clean terminal view by default.
+"""
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import os
 import shutil
@@ -23,15 +28,41 @@ def run_json(cmd: list[str]) -> Any:
         return None
 
 
-def rex_rows(session: str, host: str | None) -> tuple[list[tuple[str, str, str, str, str]], int]:
+def format_age(iso_ts: str | None) -> str:
+    if not iso_ts:
+        return "-"
+    try:
+        # Handle Go/RFC3339 fractional nanoseconds by trimming >6 fractional digits
+        cleaned = iso_ts.replace("Z", "+00:00")
+        if "." in cleaned:
+            head, tail = cleaned.split(".", 1)
+            tz_idx = max(tail.find("+"), tail.find("-"))
+            if tz_idx != -1:
+                frac, tz = tail[:tz_idx], tail[tz_idx:]
+                cleaned = f"{head}.{frac[:6]}{tz}"
+        parsed = dt.datetime.fromisoformat(cleaned)
+        delta = max(0, int((dt.datetime.now(dt.timezone.utc) - parsed.astimezone(dt.timezone.utc)).total_seconds()))
+        if delta < 60:
+            return f"{delta}s"
+        if delta < 3600:
+            return f"{delta // 60}m{delta % 60:02d}s"
+        return f"{delta // 3600}h{(delta % 3600) // 60:02d}m"
+    except ValueError:
+        return "-"
+
+
+def collect_rex_session(session: str, host: str | None) -> dict[str, Any]:
+    out: dict[str, Any] = {"session": session, "host": host or "local", "workers": [], "error": None}
     if not shutil.which("rex"):
-        return [], 0
+        out["error"] = "rex not in PATH"
+        return out
     prefix = ["rex", "-S", host] if host else ["rex"]
     insp = run_json([*prefix, "session", "inspect", session, "--json"])
     if not insp:
-        return [], 0
-    rows = []
-    active = 0
+        out["error"] = f"session {session!r} not found"
+        return out
+    out["session_id"] = insp.get("session_id")
+    out["label"] = insp.get("label") or session
     for win in insp.get("windows", []):
         wlabel = win.get("label", "?")
         if wlabel.lower() == "board":
@@ -46,103 +77,179 @@ def rex_rows(session: str, host: str | None) -> tuple[list[tuple[str, str, str, 
                 if records:
                     rec = records[-1]
                     state = str(rec.get("state", "?"))
+                    kind = rec.get("kind")
                     app = str(rec.get("effective_app") or rec.get("app") or "-")
                     msg = str(rec.get("msg") or rec.get("title") or "")
-                    if state == "working" and ex is None:
-                        active += 1
+                    updated_at = rec.get("updated_at")
+                    record_id = rec.get("id")
+                    running = ex is None and state in ("working", "blocked")
                 else:
+                    kind = None
+                    updated_at = None
+                    record_id = None
                     if ex is not None:
                         state = f"exit:{ex.get('exit_code')}"
+                        running = False
                     else:
                         state = "running"
-                        active += 1
+                        running = True
                     app = "-"
                     msg = "(no OSC 7501)"
-                rows.append((wlabel, bid[-6:], state, app, msg))
-    return rows, active
+                out["workers"].append(
+                    {
+                        "tab": wlabel,
+                        "block_id": bid,
+                        "short_id": bid[-6:],
+                        "record_id": record_id,
+                        "state": state,
+                        "kind": kind,
+                        "app": app,
+                        "msg": msg,
+                        "updated_at": updated_at,
+                        "age": format_age(updated_at),
+                        "running": running,
+                        "exit_code": ex.get("exit_code") if isinstance(ex, dict) else None,
+                    }
+                )
+    return out
 
 
-def hc_summary() -> list[str]:
+def collect_hc() -> list[str]:
     if not shutil.which("hc"):
         return []
     res = subprocess.run(["hc", "ls", "--table"], capture_output=True, text=True)
     if res.returncode != 0:
         return []
-    lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
-    return lines
+    return [ln for ln in res.stdout.splitlines() if ln.strip()]
 
 
-def load_beads(jsonl: Path) -> list[dict[str, Any]]:
-    if not jsonl.exists():
-        return []
-    out = []
-    for raw in jsonl.read_text(encoding="utf-8").splitlines():
+def collect_beads(repo: str | None, jsonl_path: str | None) -> dict[str, Any]:
+    path = Path(jsonl_path) if jsonl_path else Path(os.path.expanduser(f"~/flakes-worktrees/{repo}/beads/.beads/issues.jsonl"))
+    out: dict[str, Any] = {"repo": repo or path.parent.parent.name, "path": str(path), "beads": []}
+    if not path.exists():
+        return out
+    items: list[dict[str, Any]] = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
         raw = raw.strip()
         if not raw:
             continue
         try:
-            out.append(json.loads(raw))
+            obj = json.loads(raw)
         except json.JSONDecodeError:
-            pass
-    order = {"in_progress": 0, "open": 1, "blocked": 2, "deferred": 3, "closed": 4}
-    out.sort(key=lambda b: (order.get(b.get("status", "open"), 9), b.get("priority", 2), b.get("title", "")))
+            continue
+        items.append(
+            {
+                "id": obj.get("id"),
+                "title": obj.get("title"),
+                "status": obj.get("status", "open"),
+                "priority": obj.get("priority", 2),
+                "assignee": obj.get("assignee"),
+                "external_ref": obj.get("external_ref"),
+                "labels": obj.get("labels") or [],
+            }
+        )
+    order = {"in_progress": 0, "blocked": 1, "open": 2, "deferred": 3, "closed": 4}
+    items.sort(key=lambda b: (order.get(str(b["status"]), 9), int(b["priority"]), str(b["title"])))
+    out["beads"] = items
     return out
 
 
-def render(args: argparse.Namespace) -> None:
-    rows, active = rex_rows(args.session, args.host) if args.session else ([], 0)
-    hc_lines = hc_summary() if args.include_hc else []
-    jsonl = Path(args.jsonl) if args.jsonl else Path(os.path.expanduser(f"~/flakes-worktrees/{args.repo}/beads/.beads/issues.jsonl"))
-    beads = load_beads(jsonl) if args.repo or args.jsonl else []
+def build_snapshot(args: argparse.Namespace) -> dict[str, Any]:
+    sessions = [collect_rex_session(s, args.host) for s in (args.session or [])]
+    active = sum(1 for s in sessions for w in s["workers"] if w["running"])
+    attention = [
+        {"session": s["session"], **w}
+        for s in sessions
+        for w in s["workers"]
+        if w["state"] in ("blocked", "error")
+    ]
+    queues = []
+    for repo in args.repo or []:
+        queues.append(collect_beads(repo, None))
+    if args.jsonl:
+        queues.append(collect_beads(None, args.jsonl))
+    hc_lines = collect_hc() if args.include_hc else []
+    return {
+        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "active_workers": active,
+        "attention": attention,
+        "rex_sessions": sessions,
+        "herdr_lines": hc_lines,
+        "beads_queues": queues,
+    }
 
-    if not args.once:
+
+def render_text(snap: dict[str, Any], clear: bool) -> None:
+    if clear:
         sys.stdout.write("\x1b[2J\x1b[H")
-    banner = f"ACTIVE WORKERS: {active}" if active else "IDLE (0 active Rex workers)"
-    print(f"=== agent-fleet-ops Board · {time.strftime('%H:%M:%S')} · {banner} ===")
-    if args.session:
-        host_tag = f" on {args.host}" if args.host else ""
-        print(f"\nREX SESSION ({args.session}{host_tag}):")
-        print(f"  {'TAB':<16} {'BLOCK':<8} {'STATE':<10} {'APP':<10} {'CURRENT STEP (OSC 7501)'}")
-        print("  " + "-" * 86)
-        if rows:
-            for wlabel, short_bid, state, app, msg in rows:
-                print(f"  {wlabel:<16} {short_bid:<8} {state:<10} {app:<10} {msg[:44]}")
-        else:
-            print("  (no worker tabs open)")
+    now = time.strftime("%H:%M:%S")
+    active = snap["active_workers"]
+    banner = f"ACTIVE: {active}" if active else "IDLE (0 active)"
+    if snap["attention"]:
+        banner += f" · ATTENTION: {len(snap['attention'])}"
+    print(f"=== agent-fleet-ops Board · {now} · {banner} ===")
 
-    if hc_lines:
+    if snap["attention"]:
+        print("\n!! ATTENTION REQUIRED:")
+        for a in snap["attention"]:
+            kind = f" ({a['kind']})" if a.get("kind") else ""
+            print(f"  [{a['session']}/{a['tab']}] {a['state']}{kind} · {a['age']} · {a['msg']}")
+
+    for s in snap["rex_sessions"]:
+        tag = f"{s.get('label', s['session'])} ({s['host']})"
+        print(f"\nREX · {tag}:")
+        if s.get("error"):
+            print(f"  ({s['error']})")
+            continue
+        print(f"  {'TAB':<16} {'BLOCK':<8} {'STATE':<10} {'AGE':<7} {'APP':<9} {'CURRENT STEP (OSC 7501)'}")
+        print("  " + "-" * 90)
+        if not s["workers"]:
+            print("  (no worker tabs open)")
+        for w in s["workers"]:
+            print(
+                f"  {w['tab']:<16} {w['short_id']:<8} {w['state']:<10} "
+                f"{w['age']:<7} {w['app']:<9} {w['msg'][:40]}"
+            )
+
+    if snap["herdr_lines"]:
         print("\nHERDR-CORE (hc ls):")
-        for ln in hc_lines[:15]:
+        for ln in snap["herdr_lines"][:12]:
             print(f"  {ln}")
 
-    if beads:
-        print(f"\nBEADS-Q QUEUE ({jsonl}):")
+    for q in snap["beads_queues"]:
+        print(f"\nBEADS-Q · {q['repo']}:")
         print(f"  {'BEAD':<10} {'STATUS':<12} {'OWNER':<10} {'TASK'}")
-        print("  " + "-" * 86)
-        for b in beads:
+        print("  " + "-" * 90)
+        if not q["beads"]:
+            print("  (no beads found in local cache)")
+        for b in q["beads"]:
             print(
-                f"  {str(b.get('id', '?')):<10} {str(b.get('status', '?')):<12} "
-                f"{str(b.get('assignee') or '-'):<10} {str(b.get('title', ''))[:52]}"
+                f"  {str(b['id']):<10} {str(b['status']):<12} "
+                f"{str(b['assignee'] or '-'):<10} {str(b['title'])[:54]}"
             )
     sys.stdout.flush()
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--session", default=None, help="Rex session label or ID")
+    parser.add_argument("--session", action="append", help="Rex session label or ID (repeatable)")
     parser.add_argument("--host", default=None, help="Optional Rex host label (-S)")
-    parser.add_argument("--repo", default=None, help="Repo name under ~/flakes-worktrees/<repo>/beads")
+    parser.add_argument("--repo", action="append", help="Repo name under ~/flakes-worktrees/<repo>/beads (repeatable)")
     parser.add_argument("--jsonl", default=None, help="Explicit path to .beads/issues.jsonl")
-    parser.add_argument("--include-hc", action="store_true", help="Also display herdr-core (hc ls) terminals")
+    parser.add_argument("--include-hc", action="store_true", help="Include herdr-core (hc ls) terminals")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON snapshot once and exit")
     parser.add_argument("--interval", type=float, default=5.0, help="Refresh interval in seconds")
     parser.add_argument("--once", action="store_true", help="Render once and exit")
     args = parser.parse_args()
 
+    if args.json:
+        print(json.dumps(build_snapshot(args), indent=2))
+        return 0
     if args.once:
-        render(args)
+        render_text(build_snapshot(args), clear=False)
         return 0
     while True:
-        render(args)
+        render_text(build_snapshot(args), clear=True)
         time.sleep(args.interval)
 
 
