@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Launch a coding agent through afo-osc7501-stream in a Rex tab or herdr-core (hc) terminal.
+
+The agent runs headless as `<agent> | afo-osc7501-stream` under `bash -o pipefail`, so
+the terminal's exit code is the agent's own. With --json, prints the new worker's
+metadata (`backend`, `id`, `bead`, `harness`, `cwd`, ...) and returns immediately.
+
+Arguments after `--` are appended to the harness command (e.g. `-- --model opus`).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+# harness -> (command, how the prompt is delivered, trailing arguments)
+HARNESSES: dict[str, tuple[list[str], str, list[str]]] = {
+    "claude": (["claude", "-p", "--verbose", "--output-format", "stream-json"], "stdin", []),
+    "codex": (["codex", "exec", "--json"], "stdin", ["-"]),
+    "agy": (["agy", "-p", "--output-format", "stream-json"], "stdin", []),
+    "opencode": (["opencode", "run", "--format", "json"], "arg", []),
+    "copilot": (["copilot"], "arg", ["-p"]),
+    "deepseek": (["dsh", "--profile", "headless"], "arg", []),
+}
+# Linux rejects any single argv entry of 128 KiB or more (MAX_ARG_STRLEN).
+MAX_SCRIPT_BYTES = 120_000
+LAUNCH_TIMEOUT = 60
+
+
+class LaunchError(Exception):
+    pass
+
+
+def slug(text: str) -> str:
+    """Reduce text to a valid hc terminal name: 1-32 of a-z 0-9 - _ . and not like `t7`."""
+    out = re.sub(r"[^a-z0-9._-]+", "-", text.lower()).strip("-_.")[:32].rstrip("-_.") or "worker"
+    return f"w-{out}" if re.fullmatch(r"t\d+[a-z]*", out) else out
+
+
+def detect_repo(cwd: str) -> str:
+    """Name the repository of cwd; linked worktrees resolve to their main checkout."""
+    try:
+        res = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return Path(cwd).name
+    common = Path(res.stdout.strip()) if res.returncode == 0 else None
+    if common is None:
+        return Path(cwd).name
+    return common.parent.name if common.name == ".git" else common.name.removesuffix(".git")
+
+
+def build_script(args: argparse.Namespace, stream_bin: str, record_id: str, title: str) -> str:
+    """Compose the `agent | afo-osc7501-stream` pipeline, run by `bash -o pipefail -c`."""
+    has_prompt = args.prompt is not None or args.prompt_file is not None
+    if args.cmd is not None:
+        # The newlines keep a trailing comment in --cmd from swallowing the closing paren.
+        agent, delivery = f"(\n{args.cmd}\n)", "stdin"
+    else:
+        head, delivery, tail = HARNESSES[args.harness]
+        agent = shlex.join([*head, *args.extra, *tail])
+
+    if delivery == "arg":
+        prompt = shlex.quote(args.prompt) if args.prompt is not None else f'"$(cat {shlex.quote(args.prompt_file)})"'
+        agent = f"{agent} {prompt} </dev/null"
+    elif has_prompt:
+        agent += f" <<<{shlex.quote(args.prompt)}" if args.prompt is not None else f" <{shlex.quote(args.prompt_file)}"
+
+    stream = shlex.join([stream_bin, "--harness", args.harness, "--id", record_id, "--title", title])
+    script = f"{agent} | {stream}"
+    if len(script.encode("utf-8")) > MAX_SCRIPT_BYTES:
+        raise LaunchError("prompt too large to pass inline; use --prompt-file")
+    return script
+
+
+def build_launch(args: argparse.Namespace, script: str, name: str, labels: dict[str, str]) -> list[str]:
+    worker = ["bash", "-o", "pipefail", "-c", script]
+    if args.backend == "rex":
+        cmd = ["rex", *(["-S", args.host] if args.host else []), "window", "new"]
+        if args.session:
+            cmd += ["--session", args.session]
+        if args.cwd:
+            cmd += ["--cwd", args.cwd]
+        return [*cmd, "--keep-open", "--focus=false", "--json", name, "--", *worker]
+    # Like a Rex tab, the worker must survive the coordinator that launched it.
+    cmd = ["hc", "run", "--bg", "--json", "--outlive-parent", "--name", name]
+    if args.host:
+        cmd += ["--on", args.host]
+    if args.cwd:
+        cmd += ["--cwd", args.cwd]
+    for key, value in labels.items():
+        cmd += ["--label", f"{key}={value}"]
+    return [*cmd, "--", *worker]
+
+
+def launch(cmd: list[str]) -> dict[str, Any]:
+    if not shutil.which(cmd[0]):
+        raise LaunchError(f"{cmd[0]} not in PATH")
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=LAUNCH_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise LaunchError(f"{cmd[0]} did not answer in {LAUNCH_TIMEOUT}s; the worker may still have started") from None
+    if res.returncode != 0:
+        raise LaunchError(f"{cmd[0]} failed ({res.returncode}): {(res.stderr or res.stdout).strip()}")
+    try:
+        out = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        out = None
+    if not isinstance(out, dict):
+        raise LaunchError(f"worker started, but {cmd[0]} printed unexpected output: {res.stdout.strip()!r}")
+    return out
+
+
+def worker_ids(args: argparse.Namespace, out: dict[str, Any]) -> dict[str, Any]:
+    """Extract the worker's address and the command that waits on it."""
+    if args.backend == "hc":
+        if not out.get("address"):
+            raise LaunchError(f"worker started, but hc returned no address: {out}")
+        return {"id": out["address"], "wait_command": ["hc", "wait", out["address"], "--json"]}
+    blocks = out.get("block_ids") or []
+    if not blocks:
+        raise LaunchError(f"worker started, but rex returned no block id: {out}")
+    wait = ["rex", *(["-S", args.host] if args.host else []), "wait"]
+    if args.session:
+        wait += ["--session", args.session]
+    return {"id": blocks[0], "window_id": out.get("window_id"), "wait_command": [*wait, "--json", blocks[0]]}
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    # Split by hand: argparse would otherwise accept stray positionals as harness arguments.
+    extra: list[str] = []
+    if "--" in argv:
+        cut = argv.index("--")
+        argv, extra = argv[:cut], argv[cut + 1 :]
+
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--backend", choices=("rex", "hc"), default=os.environ.get("AFO_BACKEND"),
+                        help="Terminal runtime (required unless $AFO_BACKEND is set)")
+    parser.add_argument("--harness", choices=(*HARNESSES, "generic"), default=None,
+                        help="Agent to run, or with --cmd the stream format to parse (default there: generic)")
+    parser.add_argument("--cmd", default=None, help="Run this shell command instead of the harness's own")
+    prompt = parser.add_mutually_exclusive_group()
+    prompt.add_argument("--prompt", default=None, help="Task text (visible in the terminal's argv)")
+    prompt.add_argument("--prompt-file", default=None, help="File with the task, on the machine running the worker")
+    parser.add_argument("--bead", default=None, help="Bead ID this worker is on")
+    parser.add_argument("--repo", default=None, help="Repo name (default: detected from a local --cwd)")
+    parser.add_argument("--cwd", default=None, help="Working directory (default: current; with --host, that host's)")
+    parser.add_argument("--name", default=None, help="Rex tab label / hc terminal name (default: <bead>-<harness>)")
+    parser.add_argument("--title", default=None, help="OSC 7501 title")
+    parser.add_argument("-S", "--host", default=None, help="Remote host: Rex server (-S) or hc machine (--on)")
+    parser.add_argument("--session", default=None, help="Rex session label or ID (rex only)")
+    parser.add_argument("--stream-bin", default=os.environ.get("AFO_STREAM_BIN"),
+                        help="afo-osc7501-stream to use (default: beside this script; with --host, from its PATH)")
+    parser.add_argument("--json", action="store_true", help="Print worker metadata as JSON")
+    parser.add_argument("--dry-run", action="store_true", help="Print the launch command without running it")
+    args = parser.parse_args(argv)
+    args.extra = extra
+
+    if args.backend not in ("rex", "hc"):
+        parser.error("--backend rex|hc is required (or set AFO_BACKEND)")
+    if args.cmd is not None:
+        args.harness = args.harness or "generic"
+        if extra:
+            parser.error("arguments after -- only apply to a harness, not to --cmd")
+    elif args.harness in (None, "generic"):
+        parser.error("choose an agent with --harness, or pass --cmd")
+    elif not args.prompt and not args.prompt_file:
+        parser.error("--prompt or --prompt-file is required with --harness")
+    if args.session and args.backend == "hc":
+        parser.error("--session only applies to --backend rex")
+
+    if not args.host:
+        args.cwd = os.path.abspath(args.cwd or os.getcwd())
+        if not os.path.isdir(args.cwd):
+            parser.error(f"--cwd is not a directory: {args.cwd}")
+        if args.prompt_file:
+            args.prompt_file = os.path.abspath(args.prompt_file)
+            if not os.path.isfile(args.prompt_file):
+                parser.error(f"--prompt-file not found: {args.prompt_file}")
+    return args
+
+
+def main() -> int:
+    args = parse_args(sys.argv[1:])
+    repo = args.repo or (detect_repo(args.cwd) if not args.host else None)
+    name = args.name or f"{args.bead or repo or 'worker'}-{args.harness}"
+    if args.backend == "hc" and not args.name:
+        name = slug(name)
+    title = args.title or f"{args.bead or name} ({args.harness})"
+    stream_bin = args.stream_bin or (
+        "afo-osc7501-stream" if args.host else str(Path(__file__).resolve().parent / "afo-osc7501-stream")
+    )
+    # hc's status and `hc wait` follow only the root record, i.e. the one without an id.
+    record_id = "" if args.backend == "hc" else f"{repo or 'afo'}/{args.bead or name}"
+    labels = {k: v for k, v in (("bead", args.bead), ("repo", repo), ("harness", args.harness)) if v}
+
+    meta: dict[str, Any] = {
+        "backend": args.backend,
+        "id": None,
+        "bead": args.bead,
+        "harness": args.harness,
+        "cwd": args.cwd,
+        "repo": repo,
+        "name": name,
+        "host": args.host or "local",
+        "session": args.session,
+    }
+    try:
+        cmd = build_launch(args, build_script(args, stream_bin, record_id, title), name, labels)
+        if args.dry_run:
+            meta["command"] = cmd
+        else:
+            meta.update(worker_ids(args, launch(cmd)))
+    except LaunchError as exc:
+        print(f"afo-run: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(meta, indent=2))
+    elif args.dry_run:
+        print(shlex.join(meta["command"]))
+    else:
+        print(f"{meta['id']}  {name}  ({args.backend}, {meta['host']})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

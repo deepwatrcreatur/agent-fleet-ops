@@ -40,10 +40,11 @@ def emit_osc7501(
     pairs = [
         f"state={state}",
         f"app={app}",
-        f"id={record_id}",
         f"title={b64_clean(title, 60, 192)}",
         f"msg={b64_clean(msg, 120)}",
     ]
+    if record_id:
+        pairs.append(f"id={record_id}")
     if kind:
         pairs.append(f"kind={kind}")
     if progress is not None and 0 <= progress <= 100:
@@ -238,16 +239,22 @@ def main() -> int:
         choices=("claude", "codex", "agy", "opencode", "copilot", "deepseek", "generic"),
         default=os.environ.get("AFO_HARNESS", "generic"),
     )
-    parser.add_argument("--id", dest="record_id", default=os.environ.get("AFO_STATUS_ID", "afo/worker"))
+    parser.add_argument(
+        "--id",
+        dest="record_id",
+        default=os.environ.get("AFO_STATUS_ID", "afo/worker"),
+        help="Record id; pass '' for the terminal's root record, the one hc status and `hc wait` follow",
+    )
     parser.add_argument("--title", default=os.environ.get("AFO_STATUS_TITLE", "Agent Worker"))
     parser.add_argument("--app", default=None, help="OSC 7501 app name (defaults to --harness)")
     parser.add_argument("--log", default=None, help="Optional path to tee raw stdin stream")
     args = parser.parse_args()
 
     app = args.harness if args.app is None else args.app
-    segments = args.record_id.split("/")
-    if len(args.record_id) > 128 or len(segments) > 8 or not all(map(SEGMENT.fullmatch, segments)):
-        parser.error("invalid OSC 7501 id")
+    if args.record_id:
+        segments = args.record_id.split("/")
+        if len(args.record_id) > 128 or len(segments) > 8 or not all(map(SEGMENT.fullmatch, segments)):
+            parser.error("invalid OSC 7501 id")
     if not SEGMENT.fullmatch(app):
         parser.error("invalid OSC 7501 app")
 

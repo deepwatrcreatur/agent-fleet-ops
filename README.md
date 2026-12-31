@@ -23,7 +23,8 @@ flowchart TD
 | Tool / Component | Purpose |
 | --- | --- |
 | `bin/afo-osc7501-stream` | Translates headless agent streams (`claude`, `codex`, `agy`, `opencode`, `copilot`, `deepseek`, `generic`) into live human output + native **OSC 7501** (`Program Status Protocol`) records, lighting up Rex mobile/desktop badges, `vanducng/rexboard`, and `herdr-core` simultaneously. |
-| `bin/afo-board` | Repo-agnostic live oversight board joining Rex typed RPCs (`program_status`, `process`), optional `herdr-core` (`hc`) terminals, and your `beads-q` queue (`~/flakes-worktrees/<repo>/beads/.beads/issues.jsonl`). |
+| `bin/afo-run` | Unified worker launcher: runs any supported agent (or `--cmd`) through `afo-osc7501-stream` in a Rex tab or a labelled `herdr-core` terminal (`--backend rex\|hc`), returning `--json` metadata. See [`docs/herdr-backend.md`](docs/herdr-backend.md). |
+| `bin/afo-board` | Repo-agnostic live oversight board joining Rex typed RPCs (`program_status`, `process`), optional `herdr-core` (`hc`) terminals (`--include-hc`), and your `beads-q` queue (`~/flakes-worktrees/<repo>/beads/.beads/issues.jsonl`). |
 | `scripts/render_queue.py` | Reusable one-way generator projecting `beads-queue:.beads/issues.jsonl` + linked PRs (`Bead: <id>`) into a static GitHub Pages Markdown table at build time (zero bot commits on `main`). |
 | `scripts/sync_beads_to_github.py` | Reusable `beads-queue` hygiene validator (duplicate IDs, dangling deps, cycles) + idempotent one-way status/gate label sync to mirrored GitHub Issues (`external_ref: gh-<N>`). |
 | `flake.nix` | Reproducible Nix packaging for Linux (`x86_64-linux`, `aarch64-linux`) and macOS (`x86_64-darwin`, `aarch64-darwin`). |
@@ -46,14 +47,17 @@ agy -p --output-format stream-json < prompt.md \
 opencode run --format json -m "${MODEL:?Set MODEL to a listed provider/model}" "Inspect repo" \
   | afo-osc7501-stream --harness opencode --id myrepo/task-4 --title "Task 4 (OpenCode)"
 
+# Or launch the same pipeline in its own terminal, on either backend:
+afo-run --backend hc --harness claude --bead myrepo-1 --prompt-file prompt.md --json
+afo-run --backend rex --session myrepo --harness codex --bead myrepo-2 --prompt-file prompt.md --json
+
 # Run the live Rex + herdr-core + beads-q board:
-afo-board --session darwinbox --repo darwinbox
+afo-board --session darwinbox --repo darwinbox --include-hc
 ```
 
 ## Planned tracks (see `beads-q ready`)
 
 1. **Multi-harness verification:** end-to-end stream adapters and tests for `agy`, `opencode` (including free-model tiers), `copilot`, and `nix-deepseek-harness`.
-2. **Linux-first `herdr-core` (`hc`) backend:** parity for spawning, monitoring, and OSC 7501 oversight on Linux desktops without requiring macOS Rex.app.
-3. **`iroh` QUIC transport shim:** roaming-safe, zero-Tailscale/zero-Cloudflare P2P + encrypted-relay transport (QUIC connection migration on 1-bar mobile connectivity) usable underneath Rex, T3 Code, or custom bridges.
-4. **Companion Nix packaging:** package `vanducng/rexboard` (MIT) and reusable GitHub Actions workflows cleanly alongside `afo-*`.
-5. **OSC 7577 resume records:** emit authenticated resume commands (`claude --resume`, `codex exec resume`, `agy -r`, `opencode -s`) for crash/restart continuity.
+2. **`iroh` QUIC transport shim:** roaming-safe, zero-Tailscale/zero-Cloudflare P2P + encrypted-relay transport (QUIC connection migration on 1-bar mobile connectivity) usable underneath Rex, T3 Code, or custom bridges.
+3. **Companion Nix packaging:** package `vanducng/rexboard` (MIT) and reusable GitHub Actions workflows cleanly alongside `afo-*`.
+4. **OSC 7577 resume records:** emit authenticated resume commands (`claude --resume`, `codex exec resume`, `agy -r`, `opencode -s`) for crash/restart continuity.
