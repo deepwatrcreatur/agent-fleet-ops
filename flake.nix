@@ -60,6 +60,11 @@
             python3 -B -m unittest tests/test_components.py -v
             touch $out
           '';
+          osc7577 = pkgs.runCommand "afo-osc7577-tests" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+            cd ${./.}
+            python3 -B -m unittest tests/test_osc7577.py -v
+            touch $out
+          '';
           # The installed tools must find the afo package on their own.
           installed = pkgs.runCommand "afo-installed-tools" { } ''
             cd ${self.packages.${system}.default}/bin

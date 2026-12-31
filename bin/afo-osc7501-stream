@@ -2,7 +2,8 @@
 """Translate headless coding-agent JSON/text streams into live output + native OSC 7501.
 
 Supports: claude, codex, agy, opencode, copilot, deepseek, generic.
-See docs/harnesses.md for supported inputs and verification status.
+See docs/harnesses.md for supported inputs and verification status, and docs/osc7577.md
+for the resume commands reported by --emit-resume.
 """
 from __future__ import annotations
 
@@ -16,7 +17,7 @@ _root = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(p) for p in (_root, _root / "lib/python") if (p / "afo/__init__.py").is_file()]
 
 from afo import events
-from afo.osc import emit_osc7501, validate_id, validate_segment
+from afo.osc import emit_osc7501, emit_osc7577, validate_id, validate_segment
 from afo.render import COLOR_MODES, render_worker_line, sanitize_text, use_color
 
 
@@ -44,6 +45,9 @@ def main() -> int:
     parser.add_argument("--log", default=None, help="Optional path to tee raw stdin stream")
     parser.add_argument("--color", choices=COLOR_MODES, default="auto",
                         help="Color the transcript (default: auto, i.e. on a terminal without NO_COLOR)")
+    parser.add_argument("--emit-resume", action="store_true", default=os.environ.get("AFO_EMIT_RESUME") == "1",
+                        help="Report the agent's resume command as OSC 7577, if the terminal supports it "
+                             "(default: on if AFO_EMIT_RESUME=1)")
     args = parser.parse_args()
 
     app = args.harness if args.app is None else args.app
@@ -57,8 +61,18 @@ def main() -> int:
     def emit(state, msg, kind=None):
         emit_osc7501(state, msg, record_id=args.record_id, app=app, title=args.title, kind=kind)
 
+    def report_resume(argv):
+        try:
+            # Agents look sessions up by directory, so the command has to run in this one.
+            return emit_osc7577(argv, cwd=os.getcwd() if argv else None)
+        except (OSError, ValueError) as exc:  # not worth losing the worker over
+            print(f"afo-osc7501-stream: cannot report a resume command: {exc}", file=sys.stderr)
+            return False
+
     log = open(args.log, "w", encoding="utf-8") if args.log else None
     last = "working"
+    resume = None
+    reported = False
     emit(last, f"Starting {args.harness} worker")
     try:
         for raw in sys.stdin:
@@ -69,6 +83,10 @@ def main() -> int:
                 state, display = event.state, sanitize_text(event.text)
                 if display.strip():
                     print(render_worker_line(event, color), end="" if event.chunk else "\n", flush=True)
+                argv = events.resume_argv(args.harness, event.session_id) if args.emit_resume else None
+                if argv and argv != resume:
+                    resume = argv
+                    reported = report_resume(argv) or reported
                 if last == "error" or (last == state == "done"):
                     continue
                 if state == "working" and not display.strip():
@@ -78,6 +96,10 @@ def main() -> int:
     finally:
         if log:
             log.close()
+    # Finished work must not come back. A stream that just ended may have been cut off by
+    # the terminal closing, which is when the record is needed.
+    if reported and last == "done":
+        report_resume(None)
     if last == "working":
         emit("done", f"{args.harness} stream ended")
     return int(last == "error")

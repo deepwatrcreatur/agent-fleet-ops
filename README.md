@@ -22,7 +22,7 @@ flowchart TD
 
 | Tool / Component | Purpose |
 | --- | --- |
-| `bin/afo-osc7501-stream` | Translates headless agent streams (`claude`, `codex`, `agy`, `opencode`, `copilot`, `deepseek`, `generic`) into live human output + native **OSC 7501** (`Program Status Protocol`) records, lighting up Rex mobile/desktop badges, `vanducng/rexboard`, and `herdr-core` simultaneously. Transcripts are colored by event kind on a terminal (`--color=auto\|always\|never`, honors `NO_COLOR`). |
+| `bin/afo-osc7501-stream` | Translates headless agent streams (`claude`, `codex`, `agy`, `opencode`, `copilot`, `deepseek`, `generic`) into live human output + native **OSC 7501** (`Program Status Protocol`) records, lighting up Rex mobile/desktop badges, `vanducng/rexboard`, and `herdr-core` simultaneously. Transcripts are colored by event kind on a terminal (`--color=auto\|always\|never`, honors `NO_COLOR`). `--emit-resume` also reports how to resume the agent, as **OSC 7577**; see [`docs/osc7577.md`](docs/osc7577.md). |
 | `bin/afo-run` | Unified worker launcher: runs any supported agent (or `--cmd`) through `afo-osc7501-stream` in a Rex tab or a labelled `herdr-core` terminal (`--backend rex\|hc`), returning `--json` metadata. See [`docs/herdr-backend.md`](docs/herdr-backend.md). |
 | `bin/afo-board` | Repo-agnostic live oversight board joining Rex typed RPCs (`program_status`, `process`), optional `herdr-core` (`hc`) terminals (`--include-hc`), and your `beads-q` queue (`~/flakes-worktrees/<repo>/beads/.beads/issues.jsonl`). |
 | `scripts/render_queue.py` | Reusable one-way generator projecting `beads-queue:.beads/issues.jsonl` + linked PRs (`Bead: <id>`) into a static GitHub Pages Markdown table at build time (zero bot commits on `main`). |
@@ -35,7 +35,7 @@ The `bin/afo-*` tools are thin wrappers around an importable, stdlib-only Python
 
 | Module | Contents |
 | --- | --- |
-| `afo/osc.py` | OSC 7501 sanitizing, validation, and encoding |
+| `afo/osc.py` | OSC 7501 and OSC 7577 sanitizing, validation, authentication, and encoding |
 | `afo/events.py` | `AgentEvent` model and the per-harness stream parsers |
 | `afo/render.py` | ANSI theme, `--color`/`NO_COLOR` handling, and layout helpers shared by the board and worker panes |
 | `afo/backends/rex.py`, `herdr.py` | Collect workers from, and launch them in, Rex or `herdr-core` |
@@ -72,4 +72,4 @@ afo-board --session darwinbox --repo darwinbox --include-hc
 1. **Multi-harness verification:** end-to-end stream adapters and tests for `agy`, `opencode` (including free-model tiers), `copilot`, and `nix-deepseek-harness`.
 2. **`iroh` QUIC transport shim:** roaming-safe, zero-Tailscale/zero-Cloudflare P2P + encrypted-relay transport (QUIC connection migration on 1-bar mobile connectivity) usable underneath Rex, T3 Code, or custom bridges.
 3. **Companion tools:** see [local rexboard packaging and bvr](docs/companions.md) and [GitHub queue projections](docs/github-sync.md).
-4. **OSC 7577 resume records:** emit authenticated resume commands (`claude --resume`, `codex exec resume`, `agy -r`, `opencode -s`) for crash/restart continuity.
+4. **OSC 7577 resume records:** see [docs/osc7577.md](docs/osc7577.md) (`--emit-resume` / `AFO_EMIT_RESUME=1`).

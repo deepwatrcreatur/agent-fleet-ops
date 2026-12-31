@@ -29,7 +29,8 @@ opencode run --format json -m "${MODEL:?Set MODEL first}" "Inspect repo" | "$ada
 
 | Harness | Fixture coverage |
 | --- | --- |
-| Claude and agy | Shared stream-json init, assistant text and tool blocks, result success and failure. Claude-style control requests and question tools are recognized when present. |
+| agy | Its own `init` and `result` events; `step_update` events are not displayed. Claude-style events are accepted too. |
+| Claude | Stream-json init, assistant text and tool blocks, result success and failure. Claude-style control requests and question tools are recognized when present. |
 | Codex | Thread start, command and message items, turn completion and failure. Approval RPCs are recognized if forwarded by a client. |
 | OpenCode | Step start, text, tool use, intermediate tool steps, stop, permission and error events. |
 | Copilot | Print text, tool events and selected ACP notifications and permission requests. Feed a copy of messages from an ACP client. The adapter cannot conduct an ACP session or grant permission. |
