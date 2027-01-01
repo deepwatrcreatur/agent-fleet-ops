@@ -50,13 +50,13 @@ def pad_styled(raw: str, width: int, styled: str) -> str:
 
 def color_state(state: str, enabled: bool) -> str:
     s = state.lower()
-    if s in ("blocked", "error") or (s.startswith("exit:") and s != "exit:0"):
+    if s in ("blocked", "error", "failed") or (s.startswith("exit:") and s != "exit:0"):
         return style(state, "1;31", enabled)
-    if s in ("working", "in_progress", "running"):
+    if s in ("working", "in_progress", "running", "leased"):
         return style(state, "1;33", enabled)
-    if s in ("done", "closed", "exit:0"):
+    if s in ("done", "closed", "exit:0", "succeeded"):
         return style(state, "32", enabled)
-    if s == "open":
+    if s in ("open", "queued"):
         return style(state, "36", enabled)
     return style(state, "2", enabled)
 

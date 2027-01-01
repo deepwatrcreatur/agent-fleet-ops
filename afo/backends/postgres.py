@@ -350,3 +350,38 @@ class PostgresWorkQueue:
         """
         out = self._run_sql(sql, tuples_only=True)
         return json.loads(out) if out else []
+
+
+def collect_postgres_work_units(dsn: str) -> dict[str, Any]:
+    """Read capacity, totals and recent rows in one consistent board snapshot."""
+    sql = """
+    WITH recent AS (
+      SELECT work_unit_id, status, runtime, required_caps, node_id,
+             fencing_token, receipt_json, updated_at
+      FROM work_units
+      ORDER BY (status IN ('leased', 'running')) DESC, updated_at DESC, work_unit_id
+      LIMIT 50
+    ), capacity AS (
+      SELECT node_id, active_slots, max_slots FROM nodes ORDER BY node_id
+    ), totals AS (
+      SELECT status, count(*) AS n FROM work_units GROUP BY status
+    )
+    SELECT json_build_object(
+      'nodes', (SELECT json_agg(capacity) FROM capacity),
+      'work_units', (SELECT json_agg(recent) FROM recent),
+      'counts', (SELECT json_object_agg(status, n) FROM totals)
+    );
+    """
+    states = ("queued", "leased", "running", "failed", "succeeded", "blocked")
+    try:
+        data = json.loads(PostgresWorkQueue(dsn, timeout_s=5)._run_sql(sql))
+    except (PostgresError, json.JSONDecodeError):
+        # libpq diagnostics may contain credentials, hostnames or socket paths.
+        return {"nodes": [], "work_units": [], "counts": {},
+                "error": "Postgres unavailable. Check psql, connection settings and schema."}
+    return {
+        "nodes": data["nodes"] or [],
+        "work_units": data["work_units"] or [],
+        "counts": {**dict.fromkeys(states, 0), **(data["counts"] or {})},
+        "error": None,
+    }
