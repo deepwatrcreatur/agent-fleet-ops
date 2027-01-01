@@ -79,10 +79,11 @@
             python3 -B -m unittest tests/test_osc7577.py -v
             touch $out
           '';
-          # The installed tools must find the afo package on their own.
-          installed = pkgs.runCommand "afo-installed-tools" { } ''
+          # The installed tools must find the afo package and packaged SQL schemas on their own.
+          installed = pkgs.runCommand "afo-installed-tools" { nativeBuildInputs = [ pkgs.python3 ]; } ''
             cd ${self.packages.${system}.default}/bin
             for tool in afo-osc7501-stream afo-board afo-run afo-exec-block afo-dst afo-wasm-worker afo-beam-worker afo-microvm-worker afo-node-auth; do ./$tool --help; done
+            python3 -c 'import sys; sys.path.insert(0, "${self.packages.${system}.default}/lib/python"); from afo.backends.postgres import default_schema_path; p = default_schema_path(); assert p.is_file() and p.with_name("node_auth.sql").is_file(), p'
             touch $out
           '';
           syntax = pkgs.runCommand "afo-python-syntax" { nativeBuildInputs = [ pkgs.python3 ]; } ''

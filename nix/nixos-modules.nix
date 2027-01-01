@@ -335,7 +335,9 @@ let
             }
             WORKDIR="${stateDir}/work"
             LOGDIR="${stateDir}/logs"
-            mkdir -p "$WORKDIR" "$LOGDIR"
+            export HOME="${stateDir}/home"
+            export XDG_CACHE_HOME="${stateDir}/cache"
+            mkdir -p "$WORKDIR" "$LOGDIR" "$HOME" "$XDG_CACHE_HOME"
             ${runCmd}
           '';
         };

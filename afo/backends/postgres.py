@@ -30,13 +30,14 @@ class LeasedWorkUnit:
 def default_schema_path() -> Path:
     """Locate sql/work_units.sql in either a repo checkout or a Nix store install."""
     here = Path(__file__).resolve()
-    candidates = [
-        here.parent.parent.parent / "sql" / "work_units.sql",
-        here.parent.parent.parent.parent / "share" / "agent-fleet-ops" / "sql" / "work_units.sql",
-    ]
-    for path in candidates:
-        if path.is_file():
-            return path
+    for root in here.parents:
+        for rel in (
+            Path("sql") / "work_units.sql",
+            Path("share") / "agent-fleet-ops" / "sql" / "work_units.sql",
+        ):
+            path = root / rel
+            if path.is_file():
+                return path
     raise PostgresError("sql/work_units.sql not found beside package")
 
 
