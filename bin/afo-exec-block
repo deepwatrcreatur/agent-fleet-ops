@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Deterministic Work Unit runner and PostgreSQL (pgwire + jsonb) worker CLI.
+
+Executes typed Work Units locally (emitting compact structured receipts while
+storing raw logs off-context with SHA-256 + block_ref pointers) and optionally
+claims/completes Work Units from a pgwire-compatible PostgreSQL control plane
+with capability/capacity placement and fencing tokens.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+# The afo package sits beside bin/ in a checkout, and in lib/python when installed.
+_root = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(p) for p in (_root, _root / "lib/python") if (p / "afo/__init__.py").is_file()]
+
+from afo.backends.postgres import PostgresError, PostgresWorkQueue
+from afo.work_units import WorkUnitError, execute_work_unit, load_work_unit
+
+
+def _default_block_ref() -> str | None:
+    return os.environ.get("REX_BLOCK") or None
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    spec = load_work_unit(args.spec)
+    log_dir = Path(args.log_dir) if args.log_dir else Path(tempfile.mkdtemp(prefix="afo-wu-logs-"))
+    receipt = execute_work_unit(
+        spec,
+        cwd=args.cwd,
+        log_dir=log_dir,
+        block_ref=args.block_ref or _default_block_ref(),
+        emit_osc=args.osc7501,
+    )
+    print(json.dumps(receipt.to_dict(), indent=2))
+    return 0 if receipt.status == "succeeded" else 1
+
+
+def _cmd_pg_init(args: argparse.Namespace) -> int:
+    queue = PostgresWorkQueue(args.dsn)
+    queue.init_schema(args.schema)
+    print(json.dumps({"status": "ok", "dsn": args.dsn}))
+    return 0
+
+
+def _cmd_pg_register(args: argparse.Namespace) -> int:
+    queue = PostgresWorkQueue(args.dsn)
+    meta = json.loads(args.meta) if args.meta else {}
+    queue.register_node(
+        args.node,
+        capabilities=args.cap or [],
+        free_ram_mb=args.ram_mb,
+        max_slots=args.max_slots,
+        meta=meta,
+    )
+    print(json.dumps({"status": "ok", "node_id": args.node, "capabilities": args.cap or []}))
+    return 0
+
+
+def _cmd_pg_enqueue(args: argparse.Namespace) -> int:
+    spec = load_work_unit(args.spec)
+    queue = PostgresWorkQueue(args.dsn)
+    wu_id = queue.enqueue(spec)
+    print(json.dumps({"status": "queued", "work_unit_id": wu_id, "runtime": spec.runtime}))
+    return 0
+
+
+def _cmd_pg_worker(args: argparse.Namespace) -> int:
+    queue = PostgresWorkQueue(args.dsn)
+    log_dir = Path(args.log_dir) if args.log_dir else Path(tempfile.mkdtemp(prefix="afo-wu-logs-"))
+    while True:
+        leased = queue.claim_next(args.node, lease_seconds=args.lease_seconds)
+        if leased is None:
+            if args.once:
+                print(json.dumps({"status": "idle", "node_id": args.node}))
+                return 0
+            time.sleep(args.poll_seconds)
+            continue
+
+        receipt = execute_work_unit(
+            leased.spec,
+            cwd=args.cwd,
+            log_dir=log_dir,
+            block_ref=args.block_ref or _default_block_ref(),
+            emit_osc=args.osc7501,
+        )
+        committed = queue.complete(leased.work_unit_id, leased.fencing_token, receipt.to_dict())
+        out = {
+            "node_id": args.node,
+            "fencing_token": leased.fencing_token,
+            "committed": committed,
+            "receipt": receipt.to_dict(),
+        }
+        print(json.dumps(out, indent=2))
+        if args.once:
+            return 0 if (committed and receipt.status == "succeeded") else 1
+
+
+def _cmd_pg_reclaim(args: argparse.Namespace) -> int:
+    queue = PostgresWorkQueue(args.dsn)
+    reclaimed = queue.reclaim_expired_leases()
+    print(json.dumps({"reclaimed": reclaimed}))
+    return 0
+
+
+def _cmd_pg_status(args: argparse.Namespace) -> int:
+    queue = PostgresWorkQueue(args.dsn)
+    rows = queue.list_work_units(args.id)
+    print(json.dumps(rows, indent=2))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_run = sub.add_parser("run", help="Run a Work Unit JSON spec locally and emit a compact receipt")
+    p_run.add_argument("--spec", required=True, help="Path to Work Unit JSON file")
+    p_run.add_argument("--cwd", default=".", help="Working directory for step execution")
+    p_run.add_argument("--log-dir", default=None, help="Directory for full step logs (default: temp dir)")
+    p_run.add_argument("--block-ref", default=None, help="Rex block ID prefix for log_ref (default: $REX_BLOCK)")
+    p_run.add_argument("--osc7501", action="store_true", help="Emit live OSC 7501 progress records to stderr")
+    p_run.set_defaults(func=_cmd_run)
+
+    dsn_default = os.environ.get("AFO_PG_DSN")
+
+    p_init = sub.add_parser("pg-init", help="Initialize the PostgreSQL work_units schema")
+    p_init.add_argument("--dsn", default=dsn_default, required=dsn_default is None, help="PostgreSQL DSN (or AFO_PG_DSN)")
+    p_init.add_argument("--schema", default=None, help="Optional custom SQL schema path")
+    p_init.set_defaults(func=_cmd_pg_init)
+
+    p_reg = sub.add_parser("pg-register", help="Register or heartbeat a worker node's capabilities and capacity")
+    p_reg.add_argument("--dsn", default=dsn_default, required=dsn_default is None)
+    p_reg.add_argument("--node", required=True, help="Unique node identifier")
+    p_reg.add_argument("--cap", action="append", default=[], help="Capability tag (repeatable)")
+    p_reg.add_argument("--ram-mb", type=int, required=True, help="Available RAM in MiB")
+    p_reg.add_argument("--max-slots", type=int, default=4, help="Maximum concurrent Work Units")
+    p_reg.add_argument("--meta", default=None, help="Optional JSON object stored in nodes.meta_json")
+    p_reg.set_defaults(func=_cmd_pg_register)
+
+    p_enq = sub.add_parser("pg-enqueue", help="Enqueue a Work Unit JSON spec into PostgreSQL")
+    p_enq.add_argument("--dsn", default=dsn_default, required=dsn_default is None)
+    p_enq.add_argument("--spec", required=True, help="Path to Work Unit JSON file")
+    p_enq.set_defaults(func=_cmd_pg_enqueue)
+
+    p_wrk = sub.add_parser("pg-worker", help="Claim an eligible Work Unit from PostgreSQL and execute it")
+    p_wrk.add_argument("--dsn", default=dsn_default, required=dsn_default is None)
+    p_wrk.add_argument("--node", required=True, help="Registered node ID claiming work")
+    p_wrk.add_argument("--cwd", default=".", help="Working directory for step execution")
+    p_wrk.add_argument("--log-dir", default=None, help="Directory for full step logs")
+    p_wrk.add_argument("--block-ref", default=None, help="Rex block ID prefix for log_ref")
+    p_wrk.add_argument("--lease-seconds", type=int, default=300, help="Lease TTL in seconds")
+    p_wrk.add_argument("--poll-seconds", type=float, default=2.0, help="Idle poll interval when not --once")
+    p_wrk.add_argument("--once", action="store_true", help="Claim and execute at most one Work Unit, then exit")
+    p_wrk.add_argument("--osc7501", action="store_true", help="Emit live OSC 7501 progress records to stderr")
+    p_wrk.set_defaults(func=_cmd_pg_worker)
+
+    p_rec = sub.add_parser("pg-reclaim", help="Re-queue Work Units whose leases have expired")
+    p_rec.add_argument("--dsn", default=dsn_default, required=dsn_default is None)
+    p_rec.set_defaults(func=_cmd_pg_reclaim)
+
+    p_st = sub.add_parser("pg-status", help="Inspect Work Units and jsonb receipts in PostgreSQL")
+    p_st.add_argument("--dsn", default=dsn_default, required=dsn_default is None)
+    p_st.add_argument("--id", default=None, help="Optional work_unit_id filter")
+    p_st.set_defaults(func=_cmd_pg_status)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except (WorkUnitError, PostgresError, OSError, json.JSONDecodeError) as exc:
+        print(f"afo-exec-block: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

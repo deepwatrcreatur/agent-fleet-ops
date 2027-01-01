@@ -20,12 +20,14 @@
             version = "0.1.0";
             src = ./.;
             installPhase = ''
-              mkdir -p $out/bin $out/lib/python $out/share/grc
+              mkdir -p $out/bin $out/lib/python $out/share/grc $out/share/agent-fleet-ops/sql
               # bin/afo-* look for the package in ../lib/python.
               cp -r afo $out/lib/python/afo
               cp bin/afo-osc7501-stream $out/bin/afo-osc7501-stream
               cp bin/afo-board $out/bin/afo-board
               cp bin/afo-run $out/bin/afo-run
+              cp bin/afo-exec-block $out/bin/afo-exec-block
+              cp sql/work_units.sql $out/share/agent-fleet-ops/sql/work_units.sql
               cp scripts/render_queue.py $out/bin/afo-render-queue
               cp scripts/sync_beads_to_github.py $out/bin/afo-sync-github
               cp share/grc/conf.afo-board $out/share/grc/conf.afo-board
@@ -68,7 +70,7 @@
           # The installed tools must find the afo package on their own.
           installed = pkgs.runCommand "afo-installed-tools" { } ''
             cd ${self.packages.${system}.default}/bin
-            for tool in afo-osc7501-stream afo-board afo-run; do ./$tool --help; done
+            for tool in afo-osc7501-stream afo-board afo-run afo-exec-block; do ./$tool --help; done
             touch $out
           '';
           syntax = pkgs.runCommand "afo-python-syntax" { nativeBuildInputs = [ pkgs.python3 ]; } ''
@@ -77,9 +79,15 @@
               ${./bin/afo-osc7501-stream} \
               ${./bin/afo-board} \
               ${./bin/afo-run} \
+              ${./bin/afo-exec-block} \
               ${./scripts/render_queue.py} \
               ${./scripts/sync_beads_to_github.py} \
               ${./afo}/*.py ${./afo/backends}/*.py
+            touch $out
+          '';
+          work-units = pkgs.runCommand "afo-work-unit-tests" { nativeBuildInputs = [ pkgs.python3 pkgs.postgresql ]; } ''
+            cd ${./.}
+            python3 -B -m unittest tests/test_work_units.py -v
             touch $out
           '';
           # Copies the tree so the scripts' shebangs can be patched for the sandbox.
