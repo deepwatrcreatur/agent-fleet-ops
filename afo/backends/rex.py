@@ -39,6 +39,7 @@ def collect_rex_session(session: str, host: str | None) -> dict[str, Any]:
         wlabel = win.get("label", "?")
         if wlabel.lower() == "board":
             continue
+        blocks_in_window = sum(len(layer.get("blocks", [])) for layer in win.get("layers", []))
         for layer in win.get("layers", []):
             for blk in layer.get("blocks", []):
                 bid = blk["block_id"]
@@ -70,6 +71,8 @@ def collect_rex_session(session: str, host: str | None) -> dict[str, Any]:
                 out["workers"].append(
                     {
                         "tab": wlabel,
+                        "window_id": win.get("window_id"),
+                        "blocks_in_window": blocks_in_window,
                         "block_id": bid,
                         "short_id": bid[-6:],
                         "record_id": record_id,
@@ -84,6 +87,18 @@ def collect_rex_session(session: str, host: str | None) -> dict[str, Any]:
                     }
                 )
     return out
+
+
+def capture_block(session: str, block_id: str, host: str | None = None) -> str | None:
+    """A block's screen and scrollback as text, or None if Rex could not give it."""
+    res = subprocess.run([*rex_prefix(host), "capture", "-s", session, "-b", block_id, "--trim"],
+                         capture_output=True, text=True)
+    return res.stdout if res.returncode == 0 else None
+
+
+def close_window(session: str, window_id: str, host: str | None = None) -> bool:
+    res = subprocess.run([*rex_prefix(host), "window", "close", "-s", session, window_id], capture_output=True, text=True)
+    return res.returncode == 0
 
 
 def rex_command(
