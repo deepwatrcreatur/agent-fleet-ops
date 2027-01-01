@@ -28,6 +28,7 @@
               cp bin/afo-run $out/bin/afo-run
               cp bin/afo-exec-block $out/bin/afo-exec-block
               cp bin/afo-dst $out/bin/afo-dst
+              cp bin/afo-wasm-worker $out/bin/afo-wasm-worker
               cp sql/work_units.sql $out/share/agent-fleet-ops/sql/work_units.sql
               cp scripts/render_queue.py $out/bin/afo-render-queue
               cp scripts/sync_beads_to_github.py $out/bin/afo-sync-github
@@ -71,7 +72,7 @@
           # The installed tools must find the afo package on their own.
           installed = pkgs.runCommand "afo-installed-tools" { } ''
             cd ${self.packages.${system}.default}/bin
-            for tool in afo-osc7501-stream afo-board afo-run afo-exec-block afo-dst; do ./$tool --help; done
+            for tool in afo-osc7501-stream afo-board afo-run afo-exec-block afo-dst afo-wasm-worker; do ./$tool --help; done
             touch $out
           '';
           syntax = pkgs.runCommand "afo-python-syntax" { nativeBuildInputs = [ pkgs.python3 ]; } ''
@@ -82,6 +83,7 @@
               ${./bin/afo-run} \
               ${./bin/afo-exec-block} \
               ${./bin/afo-dst} \
+              ${./bin/afo-wasm-worker} \
               ${./scripts/render_queue.py} \
               ${./scripts/sync_beads_to_github.py} \
               ${./afo}/*.py ${./afo/backends}/*.py
@@ -95,6 +97,13 @@
           dst = pkgs.runCommand "afo-dst-tests" { nativeBuildInputs = [ pkgs.python3 pkgs.postgresql ]; } ''
             cd ${./.}
             python3 -B -m unittest tests/test_dst.py -v
+            touch $out
+          '';
+          wasm-worker = pkgs.runCommand "afo-wasm-worker-tests" {
+            nativeBuildInputs = [ pkgs.python3 pkgs.postgresql pkgs.wasmtime pkgs.wabt ];
+          } ''
+            cd ${./.}
+            python3 -B -m unittest tests/test_wasm_worker.py -v
             touch $out
           '';
           # Copies the tree so the scripts' shebangs can be patched for the sandbox.

@@ -26,6 +26,7 @@ flowchart TD
 | `bin/afo-run` | Unified worker launcher: runs any supported agent (or `--cmd`) through `afo-osc7501-stream` in a Rex tab or a labelled `herdr-core` terminal (`--backend rex\|hc`), returning `--json` metadata. See [`docs/herdr-backend.md`](docs/herdr-backend.md). |
 | `bin/afo-exec-block` | Deterministic, zero-LLM Work Unit runner emitting compact JSON receipts + off-context `block_ref` logs + live OSC 7501, with an optional PostgreSQL (`pgwire` + `jsonb`) capability- and capacity-aware placement ledger (`sql/work_units.sql`). See [`docs/work-units.md`](docs/work-units.md). |
 | `bin/afo-dst` | Seeded Deterministic Simulation Testing (DST) harness hammering lease expiry, node churn, slot limits, and fencing tokens against the Work Unit state machine with optional PostgreSQL differential verification. See [`docs/dst.md`](docs/dst.md). |
+| `bin/afo-wasm-worker` | Wasm Work Unit executor (`wasmtime` + WASI deny-by-default directory/env isolation, fuel & memory limits) claiming `runtime = 'wasm'` jobs over PostgreSQL `pgwire` and emitting compact `jsonb` receipts + OSC 7501. See [`docs/wasm-worker.md`](docs/wasm-worker.md). |
 | `bin/afo-board` | Repo-agnostic live oversight board joining Rex typed RPCs (`program_status`, `process`), optional `herdr-core` (`hc`) terminals (`--include-hc`), and your `beads-q` queue (`~/flakes-worktrees/<repo>/beads/.beads/issues.jsonl`). |
 | `scripts/render_queue.py` | Reusable one-way generator projecting `beads-queue:.beads/issues.jsonl` + linked PRs (`Bead: <id>`) into a static GitHub Pages Markdown table at build time (zero bot commits on `main`). |
 | `scripts/sync_beads_to_github.py` | Reusable `beads-queue` hygiene validator (duplicate IDs, dangling deps, cycles) + idempotent one-way status/gate label sync to mirrored GitHub Issues (`external_ref: gh-<N>`). |
@@ -44,6 +45,7 @@ The `bin/afo-*` tools are thin wrappers around an importable, stdlib-only Python
 | `afo/backends/beads.py` | `beads-q` JSONL reader |
 | `afo/work_units.py`, `afo/backends/postgres.py` | Typed Work Unit runner (`exec`/`policy` steps, compact receipts) and PostgreSQL (`pgwire` + `jsonb`) placement/fencing ledger |
 | `afo/dst.py` | Virtual-clock seeded DST simulator, invariant checker, and PostgreSQL differential verifier |
+| `afo/wasm_runner.py` | `wasmtime` WASI capability/fuel-bounded Work Unit executor for `runtime = 'wasm'` |
 
 ## Quickstart
 
