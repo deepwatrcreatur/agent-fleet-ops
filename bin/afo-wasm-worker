@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Run `runtime = "wasm"` Work Units under wasmtime, with fuel limits and no ambient capabilities.
+
+Runs a spec locally, or claims Wasm Work Units from the PostgreSQL control plane and
+commits fenced receipts. Results are JSON on stdout.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+# The afo package sits beside bin/ in a checkout, and in lib/python when installed.
+_root = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(p) for p in (_root, _root / "lib/python") if (p / "afo/__init__.py").is_file()]
+
+from afo.backends.postgres import PostgresError, PostgresWorkQueue
+from afo.wasm_runner import check_wasm_spec, execute_wasm_work_unit, rejected_receipt
+from afo.work_units import WorkUnitError, WorkUnitReceipt, WorkUnitSpec, load_work_unit
+
+
+def _execute(spec: WorkUnitSpec, args: argparse.Namespace, log_dir: str) -> WorkUnitReceipt:
+    return execute_wasm_work_unit(
+        spec,
+        cwd=args.cwd,
+        log_dir=log_dir,
+        block_ref=args.block_ref,
+        emit_osc=args.osc7501,
+        allowed_roots=args.allow_path,
+        wasmtime_bin=args.wasmtime,
+    )
+
+
+def _log_dir(args: argparse.Namespace) -> str:
+    return args.log_dir or tempfile.mkdtemp(prefix="afo-wasm-logs-")
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    spec = check_wasm_spec(load_work_unit(args.spec))
+    receipt = _execute(spec, args, _log_dir(args))
+    print(json.dumps(receipt.to_dict(), indent=2))
+    return 0 if receipt.status == "succeeded" else 1
+
+
+def _cmd_pg_worker(args: argparse.Namespace) -> int:
+    # Without a runtime, this worker would claim Work Units only to fail them.
+    if shutil.which(args.wasmtime) is None:
+        raise WorkUnitError(f"{args.wasmtime!r} not found; refusing to claim work")
+    queue = PostgresWorkQueue(args.dsn)
+    log_dir = _log_dir(args)
+    while True:
+        leased = queue.claim_next(args.node, lease_seconds=args.lease_seconds, runtime="wasm")
+        if leased is None:
+            if args.once:
+                print(json.dumps({"status": "idle", "node_id": args.node}))
+                return 0
+            time.sleep(args.poll_seconds)
+            continue
+
+        try:
+            receipt = _execute(leased.spec, args, log_dir)
+        except (WorkUnitError, OSError) as exc:
+            # Complete it anyway, so that it does not hold its lease and node slot.
+            receipt = rejected_receipt(leased.spec, str(exc), block_ref=args.block_ref)
+        committed = queue.complete(leased.work_unit_id, leased.fencing_token, receipt.to_dict())
+        out = {
+            "node_id": args.node,
+            "fencing_token": leased.fencing_token,
+            "committed": committed,
+            "receipt": receipt.to_dict(),
+        }
+        print(json.dumps(out, indent=2), flush=True)
+        if args.once:
+            return 0 if (committed and receipt.status == "succeeded") else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--cwd", default=".", help="Root for the module, preopen, policy and artifact paths in a spec")
+    common.add_argument(
+        "--allow-path",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="Also let specs refer to paths under DIR (repeatable; default: only --cwd)",
+    )
+    common.add_argument("--log-dir", default=None, help="Directory for full step logs (default: temp dir)")
+    common.add_argument(
+        "--block-ref",
+        default=os.environ.get("REX_BLOCK") or None,
+        help="Rex block ID prefix for log_ref (default: $REX_BLOCK)",
+    )
+    common.add_argument("--wasmtime", default="wasmtime", help="wasmtime executable (default: from PATH)")
+    common.add_argument("--osc7501", action="store_true", help="Emit live OSC 7501 progress records to stderr")
+
+    p_run = sub.add_parser("run", parents=[common], help="Run a Wasm Work Unit JSON spec locally")
+    p_run.add_argument("--spec", required=True, help="Path to Work Unit JSON file")
+    p_run.set_defaults(func=_cmd_run)
+
+    dsn_default = os.environ.get("AFO_PG_DSN")
+    p_wrk = sub.add_parser("pg-worker", parents=[common], help="Claim and run Wasm Work Units from PostgreSQL")
+    p_wrk.add_argument("--dsn", default=dsn_default, required=dsn_default is None, help="PostgreSQL DSN (or AFO_PG_DSN)")
+    p_wrk.add_argument("--node", required=True, help="Registered node ID claiming work")
+    p_wrk.add_argument("--lease-seconds", type=int, default=300, help="Lease TTL; must exceed a unit's total timeouts")
+    p_wrk.add_argument("--poll-seconds", type=float, default=2.0, help="Idle poll interval when not --once")
+    p_wrk.add_argument("--once", action="store_true", help="Claim and run at most one Work Unit, then exit")
+    p_wrk.set_defaults(func=_cmd_pg_worker)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return int(args.func(args))
+    except (WorkUnitError, PostgresError, OSError) as exc:
+        print(f"afo-wasm-worker: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

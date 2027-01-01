@@ -20,7 +20,7 @@ from typing import Any, Mapping, Sequence, TextIO
 from afo.osc import emit_osc7501
 
 RUNTIMES: tuple[str, ...] = ("wasm", "beam", "nixos-microvm", "native")
-STEP_KINDS: tuple[str, ...] = ("exec", "policy")
+STEP_KINDS: tuple[str, ...] = ("exec", "policy", "wasm")
 DEFAULT_TIMEOUT_S = 300
 MAX_SUMMARY_CHARS = 240
 TAIL_LINES = 8
@@ -196,6 +196,12 @@ def parse_work_unit(data: Mapping[str, Any]) -> WorkUnitSpec:
         if kind not in STEP_KINDS:
             raise WorkUnitError(f"step {step_id!r} has invalid kind {kind!r}; expected {STEP_KINDS}")
 
+        if kind == "wasm":
+            from afo.wasm_runner import parse_wasm_step  # imports this module
+
+            steps.append(parse_wasm_step(item, step_id))
+            continue
+
         continue_on_error = bool(item.get("continue_on_error", False))
         if kind == "exec":
             cmd = _str_list(item, "cmd")
@@ -235,6 +241,10 @@ def parse_work_unit(data: Mapping[str, Any]) -> WorkUnitSpec:
                     continue_on_error=continue_on_error,
                 )
             )
+
+    kinds = {s.kind for s in steps}
+    if "wasm" in kinds and (runtime != "wasm" or "exec" in kinds):
+        raise WorkUnitError("wasm steps require runtime 'wasm' and cannot be mixed with exec steps")
 
     meta_raw = data.get("metadata", {})
     if not isinstance(meta_raw, Mapping):
@@ -442,6 +452,13 @@ def execute_work_unit(
     osc_stream: TextIO | None = None,
 ) -> WorkUnitReceipt:
     """Execute all steps deterministically and return a compact WorkUnitReceipt."""
+    if any(step.kind == "wasm" for step in spec.steps):
+        from afo.wasm_runner import execute_wasm_work_unit  # imports this module
+
+        return execute_wasm_work_unit(
+            spec, cwd=cwd, log_dir=log_dir, block_ref=block_ref, emit_osc=emit_osc, osc_stream=osc_stream
+        )
+
     work_cwd = Path(cwd).resolve()
     logs = Path(log_dir).resolve()
     t_start = time.monotonic()
