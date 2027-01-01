@@ -80,6 +80,11 @@
             python3 -B -m unittest tests/test_components.py -v
             touch $out
           '';
+          reap = pkgs.runCommand "afo-board-reap-tests" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+            cd ${./.}
+            python3 -B -m unittest tests/test_reap.py -v
+            touch $out
+          '';
           osc7577 = pkgs.runCommand "afo-osc7577-tests" { nativeBuildInputs = [ pkgs.python3 ]; } ''
             cd ${./.}
             python3 -B -m unittest tests/test_osc7577.py -v

@@ -23,7 +23,8 @@ sys.path[:0] = [str(p) for p in (_root, _root / "lib/python") if (p / "afo/__ini
 from afo.backends.beads import collect_beads
 from afo.backends.herdr import collect_hc, collect_hc_lines
 from afo.backends.postgres import collect_postgres_work_units
-from afo.backends.rex import collect_rex_session
+from afo.backends.rex import capture_block, close_window, collect_rex_session
+from afo import reap as reaper
 from afo.render import COLOR_MODES, color_agent, color_state, pad_styled, sanitize_text, style, terminal_width, use_color
 
 
@@ -195,6 +196,41 @@ def render_text(snap: dict[str, Any], clear: bool, color: bool = False, include_
     sys.stdout.flush()
 
 
+def run_reap(args: argparse.Namespace) -> int:
+    """--reap: close finished worker windows whose bead is closed; see afo/reap.py."""
+    sessions = [collect_rex_session(s, args.host) for s in args.session]
+    queues = [collect_beads(repo, None) for repo in args.repo or []]
+    if args.jsonl:
+        queues.append(collect_beads(None, args.jsonl))
+    if not any(q["beads"] for q in queues):
+        print("afo-board: --reap found no beads in the queues given; nothing is closed", file=sys.stderr)
+        return 1
+    results = reaper.reap(
+        reaper.plan(sessions, queues),
+        capture=lambda d: capture_block(d["session"], d["block_id"], args.host),
+        close=lambda d: close_window(d["session"], d["window_id"], args.host),
+        transcript_dir=Path(args.transcript_dir),
+        dry_run=args.dry_run,
+    )
+    errors = [s for s in sessions if s.get("error")]
+    if args.json:
+        print(json.dumps({"dry_run": args.dry_run, "results": results,
+                          "session_errors": [{"session": s["session"], "error": s["error"]} for s in errors]}, indent=2))
+    else:
+        for s in errors:
+            print(f"{s['session']}: {s['error']}")
+        for r in results:
+            where = f"{r['session']}/{r['tab']}"
+            line = f"{r['result']:<12} {where}  ({r['reason']})"
+            if r.get("transcript"):
+                line += f"  transcript: {r['transcript']}"
+            print(line)
+        done = sum(r["result"] in ("reaped", "would reap") for r in results)
+        windows = len({(r["session"], r["window_id"] or r["block_id"]) for r in results})
+        print(f"{'would reap' if args.dry_run else 'reaped'} {done} of {windows} windows")
+    return 1 if errors or any(r["result"] == "close failed" for r in results) else 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--session", action="append", help="Rex session label or ID (repeatable)")
@@ -208,7 +244,20 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="Emit structured JSON snapshot once and exit")
     parser.add_argument("--interval", type=float, default=5.0, help="Refresh interval in seconds")
     parser.add_argument("--once", action="store_true", help="Render once and exit")
+    parser.add_argument("--reap", action="store_true",
+                        help="Close finished afo-run windows (<bead>-<harness>, one block, process exited) whose bead "
+                             "is closed in the --repo/--jsonl queues, saving each transcript first; then exit")
+    parser.add_argument("--dry-run", action="store_true", help="With --reap: list what would be closed, change nothing")
+    parser.add_argument("--transcript-dir", default=str(reaper.default_transcript_dir()),
+                        help="With --reap: where transcripts go (default: $XDG_STATE_HOME/afo/transcripts)")
     args = parser.parse_args()
+
+    if args.dry_run and not args.reap:
+        parser.error("--dry-run needs --reap")
+    if args.reap:
+        if not args.session or not (args.repo or args.jsonl):
+            parser.error("--reap needs --session and --repo or --jsonl")
+        return run_reap(args)
 
     if args.json:
         print(json.dumps(build_snapshot(args), indent=2))
