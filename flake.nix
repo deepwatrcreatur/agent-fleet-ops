@@ -20,7 +20,7 @@
             version = "0.1.0";
             src = ./.;
             installPhase = ''
-              mkdir -p $out/bin $out/lib/python $out/share/grc $out/share/agent-fleet-ops/sql
+              mkdir -p $out/bin $out/lib/python $out/share/grc $out/share/agent-fleet-ops/sql $out/share/agent-fleet-ops/skills
               # bin/afo-* look for the package in ../lib/python.
               cp -r afo $out/lib/python/afo
               cp bin/afo-osc7501-stream $out/bin/afo-osc7501-stream
@@ -30,6 +30,7 @@
               cp bin/afo-dst $out/bin/afo-dst
               cp bin/afo-wasm-worker $out/bin/afo-wasm-worker
               cp sql/work_units.sql $out/share/agent-fleet-ops/sql/work_units.sql
+              cp -r skills/agent-fleet-ops $out/share/agent-fleet-ops/skills/agent-fleet-ops
               cp scripts/render_queue.py $out/bin/afo-render-queue
               cp scripts/sync_beads_to_github.py $out/bin/afo-sync-github
               cp share/grc/conf.afo-board $out/share/grc/conf.afo-board
