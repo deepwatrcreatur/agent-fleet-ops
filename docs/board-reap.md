@@ -20,7 +20,8 @@ the reason is printed.
 
 | Check | Why |
 | --- | --- |
-| Its label is afo-run's `<bead>-<harness>`, such as `afo-koi-claude` | Windows you named yourself, Boards and demos are never touched. `afo-run --name` labels do not qualify either |
+| Its label is afo-run's `<bead>-<harness>`, such as `afo-koi-claude` | Windows you named yourself, Boards and demos are never touched |
+| The worker's OSC 7501 record id (`<repo>/<bead>`, set by afo-run) names the same bead | An `afo-run --name` label that happens to look like another bead's is not trusted; a worker with no status record is kept |
 | It holds exactly one block | Closing the window would close any block split into it |
 | That block's process has exited (Rex reports `last_exit`) | A worker still running, or waiting for input, keeps its window |
 | The bead is `closed` in a queue given with `--repo` or `--jsonl` | Closed means the PR merged. A bead that is open, blocked, deferred or missing from the queues keeps its window, so a failed worker stays up until you deal with it |

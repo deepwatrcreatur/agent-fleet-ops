@@ -14,9 +14,13 @@ sys.path.insert(0, str(ROOT))
 from afo import reap  # noqa: E402
 
 
-def worker(tab: str, *, exit_code: int | None = 0, running: bool = False, blocks: int = 1, window: str | None = "window:w1"):
+def worker(tab: str, *, exit_code: int | None = 0, running: bool = False, blocks: int = 1,
+           window: str | None = "window:w1", record_id: str | None = "default"):
+    if record_id == "default":
+        parsed = reap.parse_label(tab)
+        record_id = f"afo/{parsed[0] if parsed else tab}"
     return {"tab": tab, "block_id": f"block:{tab}-00abcdef", "short_id": "abcdef", "window_id": window,
-            "blocks_in_window": blocks, "exit_code": exit_code, "running": running}
+            "blocks_in_window": blocks, "exit_code": exit_code, "running": running, "record_id": record_id}
 
 
 QUEUES = [{"repo": "afo", "beads": [
@@ -58,6 +62,15 @@ class DecideTest(unittest.TestCase):
         self.check(worker("afo-koi-claude"), "keep", "is in_progress")
         self.check(worker("afo-def-codex"), "keep", "is deferred")
         self.check(worker("afo-zzz-claude"), "keep", "not in the queues given")
+
+    def test_label_must_match_the_bead_the_worker_was_launched_with(self) -> None:
+        # afo-run --bead afo-koi --name afo-9mp-claude: afo-9mp is closed, afo-koi is not.
+        self.check(worker("afo-9mp-claude", record_id="afo/afo-koi"), "keep", "does not name bead afo-9mp")
+        # afo-run --name afo-9mp-claude with no --bead: the record id is the name.
+        self.check(worker("afo-9mp-claude", record_id="afo/afo-9mp-claude"), "keep", "does not name bead")
+        # No OSC 7501 record at all, or one without a repo part.
+        self.check(worker("afo-9mp-claude", record_id=None), "keep", "does not name bead")
+        self.check(worker("afo-9mp-claude", record_id="afo-9mp"), "keep", "does not name bead")
 
     def test_plan_skips_sessions_rex_could_not_read(self) -> None:
         sessions = [{"session": "gone", "error": "not found", "workers": [worker("afo-9mp-claude")]},
