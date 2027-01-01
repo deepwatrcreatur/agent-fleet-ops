@@ -30,6 +30,7 @@
               cp bin/afo-dst $out/bin/afo-dst
               cp bin/afo-wasm-worker $out/bin/afo-wasm-worker
               cp bin/afo-beam-worker $out/bin/afo-beam-worker
+              cp bin/afo-microvm-worker $out/bin/afo-microvm-worker
               cp sql/work_units.sql $out/share/agent-fleet-ops/sql/work_units.sql
               cp -r skills/agent-fleet-ops $out/share/agent-fleet-ops/skills/agent-fleet-ops
               cp -r beam-worker/lib $out/share/agent-fleet-ops/beam-worker/lib
@@ -76,7 +77,7 @@
           # The installed tools must find the afo package on their own.
           installed = pkgs.runCommand "afo-installed-tools" { } ''
             cd ${self.packages.${system}.default}/bin
-            for tool in afo-osc7501-stream afo-board afo-run afo-exec-block afo-dst afo-wasm-worker afo-beam-worker; do ./$tool --help; done
+            for tool in afo-osc7501-stream afo-board afo-run afo-exec-block afo-dst afo-wasm-worker afo-beam-worker afo-microvm-worker; do ./$tool --help; done
             touch $out
           '';
           syntax = pkgs.runCommand "afo-python-syntax" { nativeBuildInputs = [ pkgs.python3 ]; } ''
@@ -89,6 +90,7 @@
               ${./bin/afo-dst} \
               ${./bin/afo-wasm-worker} \
               ${./bin/afo-beam-worker} \
+              ${./bin/afo-microvm-worker} \
               ${./scripts/render_queue.py} \
               ${./scripts/sync_beads_to_github.py} \
               ${./afo}/*.py ${./afo/backends}/*.py
@@ -97,6 +99,18 @@
           work-units = pkgs.runCommand "afo-work-unit-tests" { nativeBuildInputs = [ pkgs.python3 pkgs.postgresql ]; } ''
             cd ${./.}
             python3 -B -m unittest tests/test_work_units.py -v
+            touch $out
+          '';
+          microvm-worker = pkgs.runCommand "afo-microvm-worker-tests" {
+            nativeBuildInputs = [ pkgs.python3 pkgs.postgresql pkgs.bubblewrap ];
+          } ''
+            cp -r ${./bin} bin
+            cp -r ${./afo} afo
+            cp -r ${./sql} sql
+            cp -r ${./tests} tests
+            chmod -R u+w bin tests
+            patchShebangs bin
+            python3 -B -m unittest tests/test_microvm_worker.py -v
             touch $out
           '';
           board-pg = pkgs.runCommand "afo-board-pg-tests" { nativeBuildInputs = [ pkgs.python3 pkgs.postgresql ]; } ''
