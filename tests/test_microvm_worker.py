@@ -104,14 +104,61 @@ class Worker(unittest.TestCase):
         self.assertIn("source=/nix/store", commands[2])
         self.assertIn("readonly=true", commands[2])
         self.assertIn("-i", commands[-2])
-        default_nixos = runner.build_incus_commands(self.config(driver="incus", guest_os="nixos"), self.cwd, self.spec.steps[0], "nix-test")
+        default_nixos = runner.build_incus_commands(
+            self.config(driver="incus", guest_os="nixos"), self.cwd, self.spec.steps[0], "nix-test", node_id="quartz-microvm"
+        )
         self.assertFalse(any("source=/nix/store" in cmd for cmd in default_nixos))
+        self.assertIn("--config", default_nixos[0])
+        self.assertIn("user.afo.node=quartz-microvm", default_nixos[0])
         with patch.object(subprocess, "run") as run:
             run.side_effect = [
                 subprocess.CompletedProcess(cmd, 9 if cmd == commands[-2] else 0) for cmd in commands
             ]
             self.assertEqual(runner.run_commands(commands, None, 30), 9)
             self.assertEqual(run.call_args.args[0], ["incus", "delete", "--force", "test"])
+
+    def test_incus_orphan_sweep_scoped_to_node(self):
+        fake_list = json.dumps(
+            [
+                {"name": "router-backup", "config": {"user.afo.node": "quartz-microvm"}},
+                {"name": "afo-untagged", "config": {}},
+                {"name": "afo-other-node", "config": {"user.afo.node": "emerald-microvm"}},
+                {"name": "afo-orphan-1", "config": {"user.afo.node": "quartz-microvm"}},
+                {"name": "afo-orphan-2", "config": {"user.afo.node": "quartz-microvm"}},
+            ]
+        )
+        with patch.object(subprocess, "run") as run:
+            run.side_effect = [
+                subprocess.CompletedProcess(["incus", "list"], 0, stdout=fake_list, stderr=""),
+                subprocess.CompletedProcess(["incus", "delete"], 0, stdout="", stderr=""),
+                subprocess.CompletedProcess(["incus", "delete"], 0, stdout="", stderr=""),
+            ]
+            swept = runner.sweep_orphaned_incus_guests("quartz-microvm")
+        self.assertEqual(swept, ["afo-orphan-1", "afo-orphan-2"])
+        deleted = [call.args[0] for call in run.call_args_list[1:]]
+        self.assertEqual(
+            deleted,
+            [["incus", "delete", "--force", "afo-orphan-1"], ["incus", "delete", "--force", "afo-orphan-2"]],
+        )
+
+    def test_incus_readiness_wait_before_exec(self):
+        config = self.config(driver="incus", guest_os="nixos")
+        commands = runner.build_incus_commands(config, self.cwd, self.spec.steps[0], "afo-ready")
+        with patch.object(subprocess, "run") as run:
+            run.side_effect = [
+                subprocess.CompletedProcess(commands[0], 0),  # launch
+                subprocess.CompletedProcess(commands[1], 0),  # device add disk0
+                subprocess.CompletedProcess(["incus", "exec"], 127),  # readiness probe 1 (not ready)
+                subprocess.CompletedProcess(["incus", "exec"], 0),  # readiness probe 2 (ready!)
+                subprocess.CompletedProcess(commands[2], 0),  # real step exec
+                subprocess.CompletedProcess(commands[3], 0),  # delete --force
+            ]
+            with patch.object(runner.time, "sleep"):
+                code = runner.run_commands(commands, None, 30, incus_ready_timeout=5.0)
+        self.assertEqual(code, 0)
+        self.assertEqual(run.call_args_list[2].args[0], ["incus", "exec", "afo-ready", "--", "/usr/bin/env", "true"])
+        self.assertEqual(run.call_args_list[3].args[0], ["incus", "exec", "afo-ready", "--", "/usr/bin/env", "true"])
+        self.assertEqual(run.call_args_list[-1].args[0], ["incus", "delete", "--force", "afo-ready"])
 
     def test_microvm(self):
         with patch.dict(os.environ, AFO_MICROVM_LAUNCHER="trusted-launch"):

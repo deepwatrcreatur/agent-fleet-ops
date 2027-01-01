@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -150,8 +151,16 @@ def build_bwrap_command(config: Sandbox, work: Path, step: WorkUnitStep):
     return [*cmd, "--", *step.cmd]
 
 
-def build_incus_commands(config: Sandbox, work: Path, step: WorkUnitStep, name: str):
+def _validate_node_id(node_id: str) -> str:
+    if not isinstance(node_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]+", node_id):
+        raise WorkUnitError("invalid node_id")
+    return node_id
+
+
+def build_incus_commands(config: Sandbox, work: Path, step: WorkUnitStep, name: str, *, node_id: str | None = None):
     launch = ["incus", "launch", "--ephemeral", config.image, name, "--profile", config.profile]
+    if node_id:
+        launch.extend(["--config", f"user.afo.node={_validate_node_id(node_id)}"])
     if config.vm:
         launch.append("--vm")
     commands = [launch]
@@ -188,14 +197,74 @@ def build_microvm_command(config: Sandbox, work: Path, step: WorkUnitStep):
     return [*cmd, "--", *step.cmd]
 
 
-def commands_for(config, work, step):
+def commands_for(config, work, step, *, node_id: str | None = None):
     if config.driver == "incus":
-        return build_incus_commands(config, work, step, "afo-" + uuid.uuid4().hex)
+        return build_incus_commands(config, work, step, "afo-" + uuid.uuid4().hex, node_id=node_id)
     builder = build_bwrap_command if config.driver == "bwrap" else build_microvm_command
     return [builder(config, work, step)]
 
 
-def run_commands(commands, output, timeout):
+def wait_incus_ready(name: str, timeout: float, *, poll_interval: float = 0.25) -> bool:
+    """Wait until an Incus guest can execute /usr/bin/env (NixOS init / VM agent)."""
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            probe = subprocess.run(
+                ["incus", "exec", name, "--", "/usr/bin/env", "true"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=min(remaining, 5.0),
+                cwd="/",
+            )
+            if probe.returncode == 0:
+                return True
+        except subprocess.TimeoutExpired:
+            pass
+        sleep_for = min(poll_interval, max(0.0, deadline - time.monotonic()))
+        if sleep_for <= 0:
+            return False
+        time.sleep(sleep_for)
+
+
+def sweep_orphaned_incus_guests(node_id: str, *, timeout: float = 30.0) -> list[str]:
+    """Delete orphaned ephemeral afo-* Incus instances tagged with this worker's node_id."""
+    owner = _validate_node_id(node_id)
+    listed = subprocess.run(
+        ["incus", "list", "--format", "json"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        cwd="/",
+    )
+    if listed.returncode != 0:
+        raise WorkUnitError(f"incus list failed (exit {listed.returncode})")
+    instances = json.loads(listed.stdout or "[]")
+    swept: list[str] = []
+    for inst in instances:
+        name = inst.get("name", "")
+        cfg = inst.get("config") or {}
+        if not name.startswith("afo-") or cfg.get("user.afo.node") != owner:
+            continue
+        deleted = subprocess.run(
+            ["incus", "delete", "--force", name],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd="/",
+        )
+        if deleted.returncode != 0:
+            raise WorkUnitError(f"failed to sweep orphaned Incus guest {name}")
+        swept.append(name)
+    return swept
+
+
+def run_commands(commands, output, timeout, *, incus_ready_timeout: float = 0.0):
     deadline = time.monotonic() + timeout
 
     def invoke(cmd, seconds):
@@ -214,7 +283,14 @@ def run_commands(commands, output, timeout):
         exe, *args = commands[0]
         return invoke([shutil.which(exe) or exe, *args], timeout)
     try:
-        for cmd in commands[:-1]:
+        for idx, cmd in enumerate(commands[:-1]):
+            if (
+                incus_ready_timeout > 0
+                and idx == len(commands) - 2
+                and cmd[:2] == ["incus", "exec"]
+                and len(cmd) >= 3
+            ):
+                wait_incus_ready(cmd[2], min(incus_ready_timeout, max(0.0, deadline - time.monotonic())))
             code = invoke(cmd, max(0, deadline - time.monotonic()))
             if code:
                 return code
@@ -289,7 +365,9 @@ def elapsed(start):
     return int((time.monotonic() - start) * 1000)
 
 
-def execute_microvm_work_unit(spec, *, cwd, log_dir, driver="auto", block_ref=None, emit_osc=False):
+def execute_microvm_work_unit(
+    spec, *, cwd, log_dir, driver="auto", block_ref=None, emit_osc=False, node_id=None
+):
     config = sandbox_config(spec, driver)
     source = Path(cwd).resolve(strict=True)
     logs = Path(log_dir).resolve()
@@ -332,7 +410,11 @@ def execute_microvm_work_unit(spec, *, cwd, log_dir, driver="auto", block_ref=No
                 with tempfile.NamedTemporaryFile(dir=logs, suffix=".log", delete=False) as output:
                     path = Path(output.name)
                     try:
-                        code = run_commands(commands_for(config, work, step), output, step.timeout_s)
+                        cmds = commands_for(config, work, step, node_id=node_id)
+                        if config.driver == "incus":
+                            code = run_commands(cmds, output, step.timeout_s, incus_ready_timeout=30.0)
+                        else:
+                            code = run_commands(cmds, output, step.timeout_s)
                     except subprocess.TimeoutExpired:
                         if config.driver == "microvm":
                             raise WorkUnitError("launcher timeout, refusing to seal")

@@ -23,12 +23,15 @@ from afo.microvm_runner import (
     execute_microvm_work_unit,
     parse_microvm_work_unit,
     sandbox_config,
+    sweep_orphaned_incus_guests,
 )
 from afo.wasm_runner import rejected_receipt
 from afo.work_units import WorkUnitError, WorkUnitReceipt, WorkUnitSpec
 
 
-def _execute(spec: WorkUnitSpec, args: argparse.Namespace, log_dir: str) -> WorkUnitReceipt:
+def _execute(
+    spec: WorkUnitSpec, args: argparse.Namespace, log_dir: str, *, node_id: str | None = None
+) -> WorkUnitReceipt:
     return execute_microvm_work_unit(
         spec,
         cwd=args.cwd,
@@ -36,6 +39,7 @@ def _execute(spec: WorkUnitSpec, args: argparse.Namespace, log_dir: str) -> Work
         block_ref=args.block_ref,
         emit_osc=args.osc7501,
         driver=args.driver,
+        node_id=node_id,
     )
 
 
@@ -66,9 +70,22 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return 0 if receipt.status == "succeeded" else 1
 
 
+def _cmd_sweep_orphans(args: argparse.Namespace) -> int:
+    swept = sweep_orphaned_incus_guests(args.node)
+    print(json.dumps({"node_id": args.node, "swept": swept}))
+    return 0
+
+
 def _cmd_pg_worker(args: argparse.Namespace) -> int:
     queue = PostgresWorkQueue(args.dsn)
     log_dir = _log_dir(args)
+    if args.driver == "incus":
+        try:
+            swept = sweep_orphaned_incus_guests(args.node)
+            if swept:
+                print(json.dumps({"node_id": args.node, "swept_orphans": swept}), flush=True)
+        except (WorkUnitError, OSError, ValueError) as exc:
+            print(f"afo-microvm-worker: startup orphan sweep skipped: {exc}", file=sys.stderr)
     while True:
         leased = queue.claim_next(args.node, lease_seconds=args.lease_seconds, runtime="nixos-microvm")
         if leased is None:
@@ -81,7 +98,7 @@ def _cmd_pg_worker(args: argparse.Namespace) -> int:
         try:
             if not sandbox_config(leased.spec, args.driver).ephemeral_copy:
                 raise WorkUnitError("queue requires ephemeral_copy")
-            receipt = _execute(leased.spec, args, log_dir)
+            receipt = _execute(leased.spec, args, log_dir, node_id=args.node)
         except (ValueError, RuntimeError, OSError) as exc:
             # Complete it anyway, so that it does not hold its lease and node slot.
             receipt = rejected_receipt(leased.spec, type(exc).__name__, block_ref=args.block_ref)
@@ -135,6 +152,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_wrk.add_argument("--poll-seconds", type=float, default=2.0, help="Idle poll interval when not --once")
     p_wrk.add_argument("--once", action="store_true", help="Claim and run at most one Work Unit, then exit")
     p_wrk.set_defaults(func=_cmd_pg_worker)
+
+    p_sweep = sub.add_parser(
+        "sweep-orphans", help="Delete orphaned ephemeral afo-* Incus guests owned by this node"
+    )
+    p_sweep.add_argument("--node", required=True, help="Registered node ID whose orphaned guests to sweep")
+    p_sweep.set_defaults(func=_cmd_sweep_orphans)
     return parser
 
 
