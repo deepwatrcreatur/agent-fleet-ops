@@ -9,7 +9,10 @@
     let
       systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
+      nixosModules = import ./nix/nixos-modules.nix { inherit self; };
     in {
+      inherit nixosModules;
+
       packages = forAllSystems (system:
         let
           pkgs = import nixpkgs { inherit system; };
@@ -176,6 +179,74 @@
             python3 -m unittest tests/test_herdr_backend.py -v
             touch $out
           '';
+        } // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          nixos-modules =
+            let
+              eval = nixpkgs.lib.nixosSystem {
+                inherit system;
+                modules = [
+                  nixosModules.default
+                  {
+                    boot.loader.grub.enable = false;
+                    fileSystems."/" = { device = "/dev/vda"; fsType = "ext4"; };
+                    networking.hostName = "afo-eval-host";
+                    system.stateVersion = "25.05";
+                    services.afo-control-plane.enable = true;
+                    services.afo-worker.instances = {
+                      wasm = {
+                        runtime = "wasm";
+                        dsn = "postgresql:///afo_control?host=/run/postgresql";
+                        capabilities = [ system "wasm-component" ];
+                        ramMb = 1024;
+                        maxSlots = 4;
+                      };
+                      beam = {
+                        runtime = "beam";
+                        dsn = "postgresql:///afo_control?host=/run/postgresql";
+                        capabilities = [ system "beam" ];
+                        ramMb = 1024;
+                        maxSlots = 2;
+                      };
+                      microvm = {
+                        runtime = "nixos-microvm";
+                        microvmDriver = "incus";
+                        dsnFile = "/run/secrets/afo-dsn";
+                        capabilities = [ system "nixos-microvm" "incus-kvm" ];
+                        ramMb = 8192;
+                        maxSlots = 2;
+                        memoryHigh = "8G";
+                        memoryMax = "12G";
+                      };
+                      auth = {
+                        runtime = "node-auth";
+                        dsnFile = "/run/secrets/afo-dsn";
+                        capabilities = [ system "signed-receipts" ];
+                        ramMb = 2048;
+                        maxSlots = 2;
+                      };
+                    };
+                  }
+                ];
+              };
+              svcs = eval.config.systemd.services;
+              timers = eval.config.systemd.timers;
+            in
+            assert eval.config.services.postgresql.enable;
+            assert svcs ? afo-control-plane-init;
+            assert timers ? afo-lease-reclaim;
+            assert svcs ? afo-worker-wasm;
+            assert svcs ? afo-worker-beam;
+            assert svcs ? afo-worker-microvm;
+            assert svcs ? afo-worker-auth;
+            assert svcs.afo-worker-microvm.serviceConfig.MemoryMax == "12G";
+            pkgs.runCommand "afo-nixos-modules-check" { } ''
+              test -x ${svcs.afo-control-plane-init.serviceConfig.ExecStart}
+              test -x ${svcs.afo-worker-wasm.serviceConfig.ExecStart}
+              test -x ${svcs.afo-worker-beam.serviceConfig.ExecStart}
+              test -x ${svcs.afo-worker-microvm.serviceConfig.ExecStart}
+              test -x ${svcs.afo-worker-auth.serviceConfig.ExecStart}
+              touch $out
+            '';
         });
     };
 }

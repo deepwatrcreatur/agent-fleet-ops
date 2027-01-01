@@ -33,7 +33,7 @@ flowchart TD
 | `bin/afo-board` | Repo-agnostic live oversight board joining Rex typed RPCs (`program_status`, `process`), optional `herdr-core` (`hc`) terminals (`--include-hc`), and your `beads-q` queue (`~/flakes-worktrees/<repo>/beads/.beads/issues.jsonl`). |
 | `scripts/render_queue.py` | Reusable one-way generator projecting `beads-queue:.beads/issues.jsonl` + linked PRs (`Bead: <id>`) into a static GitHub Pages Markdown table at build time (zero bot commits on `main`). |
 | `scripts/sync_beads_to_github.py` | Reusable `beads-queue` hygiene validator (duplicate IDs, dangling deps, cycles) + idempotent one-way status/gate label sync to mirrored GitHub Issues (`external_ref: gh-<N>`). |
-| `flake.nix` | Reproducible Nix packaging for Linux (`x86_64-linux`, `aarch64-linux`) and macOS (`x86_64-darwin`, `aarch64-darwin`). |
+| `flake.nix` | Reproducible Nix packaging for Linux (`x86_64-linux`, `aarch64-linux`) and macOS (`x86_64-darwin`, `aarch64-darwin`), plus portable NixOS modules (`nixosModules.{default,control-plane,worker}`; see [`docs/nixos-modules.md`](docs/nixos-modules.md)). |
 
 ### The `afo/` component library
 
