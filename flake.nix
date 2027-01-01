@@ -20,7 +20,7 @@
             version = "0.1.0";
             src = ./.;
             installPhase = ''
-              mkdir -p $out/bin $out/lib/python $out/share/grc $out/share/agent-fleet-ops/sql $out/share/agent-fleet-ops/skills
+              mkdir -p $out/bin $out/lib/python $out/share/grc $out/share/agent-fleet-ops/sql $out/share/agent-fleet-ops/skills $out/share/agent-fleet-ops/beam-worker
               # bin/afo-* look for the package in ../lib/python.
               cp -r afo $out/lib/python/afo
               cp bin/afo-osc7501-stream $out/bin/afo-osc7501-stream
@@ -29,8 +29,11 @@
               cp bin/afo-exec-block $out/bin/afo-exec-block
               cp bin/afo-dst $out/bin/afo-dst
               cp bin/afo-wasm-worker $out/bin/afo-wasm-worker
+              cp bin/afo-beam-worker $out/bin/afo-beam-worker
               cp sql/work_units.sql $out/share/agent-fleet-ops/sql/work_units.sql
               cp -r skills/agent-fleet-ops $out/share/agent-fleet-ops/skills/agent-fleet-ops
+              cp -r beam-worker/lib $out/share/agent-fleet-ops/beam-worker/lib
+              cp beam-worker/mix.exs $out/share/agent-fleet-ops/beam-worker/mix.exs
               cp scripts/render_queue.py $out/bin/afo-render-queue
               cp scripts/sync_beads_to_github.py $out/bin/afo-sync-github
               cp share/grc/conf.afo-board $out/share/grc/conf.afo-board
@@ -73,7 +76,7 @@
           # The installed tools must find the afo package on their own.
           installed = pkgs.runCommand "afo-installed-tools" { } ''
             cd ${self.packages.${system}.default}/bin
-            for tool in afo-osc7501-stream afo-board afo-run afo-exec-block afo-dst afo-wasm-worker; do ./$tool --help; done
+            for tool in afo-osc7501-stream afo-board afo-run afo-exec-block afo-dst afo-wasm-worker afo-beam-worker; do ./$tool --help; done
             touch $out
           '';
           syntax = pkgs.runCommand "afo-python-syntax" { nativeBuildInputs = [ pkgs.python3 ]; } ''
@@ -85,6 +88,7 @@
               ${./bin/afo-exec-block} \
               ${./bin/afo-dst} \
               ${./bin/afo-wasm-worker} \
+              ${./bin/afo-beam-worker} \
               ${./scripts/render_queue.py} \
               ${./scripts/sync_beads_to_github.py} \
               ${./afo}/*.py ${./afo/backends}/*.py
@@ -115,6 +119,22 @@
           } ''
             cd ${./.}
             python3 -B -m unittest tests/test_wasm_worker.py -v
+            touch $out
+          '';
+          beam-worker = pkgs.runCommand "afo-beam-worker-tests" {
+            nativeBuildInputs = [ pkgs.python3 pkgs.postgresql pkgs.beamPackages.elixir ];
+          } ''
+            export HOME="$TMPDIR/home"
+            export MIX_HOME="$TMPDIR/mix"
+            mkdir -p "$HOME" "$MIX_HOME"
+            cp -r ${./beam-worker} beam-worker
+            cp -r ${./bin} bin
+            cp -r ${./sql} sql
+            cp -r ${./tests} tests
+            chmod -R u+w beam-worker bin tests
+            patchShebangs bin
+            (cd beam-worker && mix test)
+            python3 -B -m unittest tests/test_beam_worker.py -v
             touch $out
           '';
           # Copies the tree so the scripts' shebangs can be patched for the sandbox.

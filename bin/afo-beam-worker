@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Run `runtime = "beam"` Work Units under an Erlang/OTP supervision tree.
+
+Runs a spec locally, or claims BEAM Work Units from the PostgreSQL control plane and commits
+fenced receipts. Results are JSON on stdout, one object per line.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+class LaunchError(RuntimeError):
+    """Raised when the Elixir worker cannot be found, compiled or started."""
+
+
+def find_project() -> Path:
+    """Locate beam-worker/ beside bin/ in a checkout, or under share/ when installed."""
+    root = Path(__file__).resolve().parent.parent
+    for path in (root / "beam-worker", root / "share/agent-fleet-ops/beam-worker"):
+        if path.is_dir():
+            return path
+    raise LaunchError("beam-worker/ not found beside bin/ or in share/agent-fleet-ops/")
+
+
+def find_tool(name: str) -> str:
+    path = shutil.which(name)
+    if path is None:
+        raise LaunchError(f"{name!r} not found in PATH")
+    return path
+
+
+def compiled(project: Path) -> Path:
+    """Return a directory of compiled modules: ebin/ if shipped, else a cache keyed by content."""
+    if (project / "ebin/Elixir.AfoBeam.CLI.beam").is_file():
+        return project / "ebin"
+
+    elixirc = find_tool("elixirc")
+    compiler = Path(elixirc).resolve()
+    sources = sorted((project / "lib").rglob("*.ex"))
+    digest = hashlib.sha256(f"{compiler}:{compiler.stat().st_mtime_ns}".encode())
+    for source in sources:
+        digest.update(hashlib.sha256(source.read_bytes()).digest())
+
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "agent-fleet-ops/beam-worker"
+    target = cache / digest.hexdigest()[:32]
+    if target.is_dir():
+        return target
+    cache.mkdir(parents=True, exist_ok=True)
+    # Compile elsewhere and rename, so that concurrent workers never see a partial build.
+    partial = Path(tempfile.mkdtemp(prefix=".build-", dir=cache))
+    try:
+        cmd = [elixirc, "--erl", "+fnu", "-o", str(partial), *map(str, sources)]
+        if subprocess.run(cmd, stdout=sys.stderr).returncode != 0:
+            raise LaunchError("could not compile beam-worker (needs Elixir 1.18 or later)")
+        try:
+            partial.rename(target)
+        except OSError:
+            if not target.is_dir():
+                raise
+    finally:
+        shutil.rmtree(partial, ignore_errors=True)
+    return target
+
+
+def positive(kind: type):
+    def parse(text: str):
+        value = kind(text)
+        if not (value > 0 and math.isfinite(value)):
+            raise argparse.ArgumentTypeError("must be positive")
+        return value
+
+    return parse
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--cwd", default=".", help="Working directory for step execution")
+    common.add_argument("--log-dir", default=None, help="Directory for full step logs (default: temp dir)")
+    common.add_argument(
+        "--block-ref",
+        default=os.environ.get("REX_BLOCK") or None,
+        help="Rex block ID prefix for log_ref (default: $REX_BLOCK)",
+    )
+    common.add_argument("--osc7501", action="store_true", help="Emit live OSC 7501 progress records to stderr")
+
+    dsn_default = os.environ.get("AFO_PG_DSN")
+    pg = argparse.ArgumentParser(add_help=False)
+    pg.add_argument("--dsn", default=dsn_default, required=dsn_default is None, help="PostgreSQL DSN (or AFO_PG_DSN)")
+
+    p_run = sub.add_parser("run", parents=[common], help="Run a BEAM Work Unit JSON spec locally")
+    p_run.add_argument("--spec", required=True, help="Path to Work Unit JSON file")
+
+    p_enq = sub.add_parser("pg-enqueue", parents=[pg], help="Validate and enqueue a BEAM Work Unit JSON spec")
+    p_enq.add_argument("--spec", required=True, help="Path to Work Unit JSON file")
+
+    p_wrk = sub.add_parser("pg-worker", parents=[pg, common], help="Claim and run BEAM Work Units from PostgreSQL")
+    p_wrk.add_argument("--node", required=True, help="Node ID claiming work; registered if it does not exist")
+    p_wrk.add_argument("--cap", action="append", metavar="TAG", help="Capability (repeatable; default: beam)")
+    p_wrk.add_argument("--ram-mb", type=positive(int), help="Available RAM in MiB (default: 512)")
+    p_wrk.add_argument(
+        "--max-slots",
+        type=positive(int),
+        help="Concurrent Work Units on this node (default: 1). "
+        "Giving --cap, --ram-mb or --max-slots replaces an existing registration",
+    )
+    p_wrk.add_argument(
+        "--lease-seconds", type=positive(int), default=300, help="Lease TTL; a unit still running then is stopped"
+    )
+    p_wrk.add_argument("--poll-seconds", type=positive(float), default=2.0, help="Idle poll interval when not --once")
+    p_wrk.add_argument("--once", action="store_true", help="Claim and run at most one Work Unit, then exit")
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    try:
+        elixir = find_tool("elixir")
+        if args.command != "run":
+            find_tool("psql")
+        if args.command != "pg-enqueue":
+            if not Path(args.cwd).is_dir():
+                raise LaunchError(f"--cwd {args.cwd!r} is not a directory")
+            args.log_dir = args.log_dir or tempfile.mkdtemp(prefix="afo-beam-logs-")
+        ebin = compiled(find_project())
+        # +fnu: UTF-8 file names and arguments in any locale. +Bd: Ctrl-C exits instead of opening a menu.
+        cmd = [elixir, "--erl", "+fnu +Bd", "-pa", str(ebin), "-e", "AfoBeam.CLI.main(System.argv())"]
+        os.execv(elixir, [*cmd, json.dumps(vars(args))])
+    except (LaunchError, OSError) as exc:
+        print(f"afo-beam-worker: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
