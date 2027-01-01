@@ -5,23 +5,23 @@
 regexp=^===.*===$
 colours=bold cyan
 -
-regexp=^(REX|HERDR-CORE|BEADS-Q)\b.*$
+regexp=^(REX|HERDR-CORE|BEADS-Q|WORK UNITS)\b.*$
 colours=bold blue
 -
 regexp=^!! ATTENTION REQUIRED:.*$
 colours=bold red
 -
 # States
-regexp=\b(blocked|error|exit:[1-9][0-9]*)\b
+regexp=\b(blocked|failed|error|exit:[1-9][0-9]*)\b
 colours=bold red
 -
-regexp=\b(working|in_progress|running)\b
+regexp=\b(working|in_progress|running|leased)\b
 colours=bold yellow
 -
-regexp=\b(done|closed|exit:0)\b
+regexp=\b(done|succeeded|closed|exit:0)\b
 colours=green
 -
-regexp=\bopen\b
+regexp=\b(open|queued)\b
 colours=cyan
 -
 # Agent harnesses / actors

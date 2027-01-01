@@ -56,3 +56,18 @@ afo-exec-block pg-worker --node kvm-worker-1 --once --osc7501
 # 5. Inspect stored jsonb receipts
 afo-exec-block pg-status --id wu-demo-1
 ```
+
+## Live Work Unit board
+
+With `psql` on PATH and `AFO_PG_DSN` set, run the live board or capture one snapshot.
+
+```sh
+afo-board --pg-dsn "$AFO_PG_DSN"
+afo-board --once --json
+```
+
+The flag overrides the environment variable. Without either, the board skips
+Postgres entirely. The optional `postgres` snapshot includes registered nodes,
+slot usage, and totals across all Work Units. It shows up to 50 rows, prioritizing
+leased and running units, then the most recently updated units. Connection
+failures appear inline while the other sections continue to refresh.

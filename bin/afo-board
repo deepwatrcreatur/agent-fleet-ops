@@ -9,7 +9,9 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import sys
+import textwrap
 import time
 from pathlib import Path
 from typing import Any
@@ -20,8 +22,9 @@ sys.path[:0] = [str(p) for p in (_root, _root / "lib/python") if (p / "afo/__ini
 
 from afo.backends.beads import collect_beads
 from afo.backends.herdr import collect_hc, collect_hc_lines
+from afo.backends.postgres import collect_postgres_work_units
 from afo.backends.rex import collect_rex_session
-from afo.render import COLOR_MODES, color_agent, color_state, pad_styled, style, terminal_width, use_color
+from afo.render import COLOR_MODES, color_agent, color_state, pad_styled, sanitize_text, style, terminal_width, use_color
 
 
 def build_snapshot(args: argparse.Namespace) -> dict[str, Any]:
@@ -41,7 +44,7 @@ def build_snapshot(args: argparse.Namespace) -> dict[str, Any]:
         queues.append(collect_beads(repo, None))
     if args.jsonl:
         queues.append(collect_beads(None, args.jsonl))
-    return {
+    snap = {
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "active_workers": active,
         "attention": attention,
@@ -52,6 +55,59 @@ def build_snapshot(args: argparse.Namespace) -> dict[str, Any]:
         "herdr_lines": collect_hc_lines() if args.include_hc and not hc_error else [],
         "beads_queues": queues,
     }
+    if args.pg_dsn:
+        snap["postgres"] = collect_postgres_work_units(args.pg_dsn)
+    return snap
+
+
+def work_unit_summary(unit: dict[str, Any]) -> str:
+    if unit["status"] == "queued":
+        return ", ".join(unit["required_caps"]) or "-"
+    receipt = unit.get("receipt_json")
+    if not isinstance(receipt, dict):
+        return "-"
+    steps = receipt.get("steps")
+    if isinstance(steps, list):
+        latest = None
+        for step in reversed(steps):
+            if isinstance(step, dict) and step.get("summary"):
+                latest = latest or step["summary"]
+                if step.get("status") in ("failed", "blocked"):
+                    return step["summary"]
+        if latest:
+            return latest
+    return receipt.get("summary") or "-"
+
+
+def render_postgres(pg: dict[str, Any], width: int, rule: str, color: bool) -> None:
+    print("\n" + style("WORK UNITS (Postgres):", "1;36", color))
+    if pg["error"]:
+        print(style("  Warning: " + pg["error"], "1;31", color))
+        return
+    nodes = pg["nodes"]
+    used = sum(n["active_slots"] for n in nodes)
+    slots = sum(n["max_slots"] for n in nodes)
+    counts = "  ".join(f"{key}={n}" for key, n in pg["counts"].items())
+    print(textwrap.fill(f"{len(nodes)} nodes  {used}/{slots} slots  {counts}", width,
+                        initial_indent="  ", subsequent_indent="  "))
+    unit_w = min(22, width // 6)
+    node_w = min(16, width // 7)
+    summary_w = width - unit_w - node_w - 34
+    header = f"  {'WORK UNIT':<{unit_w}} STATUS    RUNTIME       {'NODE':<{node_w}} FENCE SUMMARY"
+    print(style(header, "2", color))
+    print(rule)
+
+    def cell(value: Any, size: int) -> str:
+        return sanitize_text(str(value)).replace("\n", " ")[:size].ljust(size)
+
+    for u in pg["work_units"]:
+        status = pad_styled(u["status"], 9, color_state(u["status"], color))
+        print(f"  {cell(u['work_unit_id'], unit_w)} {status} {u['runtime']:<13} "
+              f"{cell(u['node_id'] or '-', node_w)} {u['fencing_token']:<5} "
+              f"{cell(work_unit_summary(u), summary_w).rstrip()}")
+    total = sum(pg["counts"].values())
+    if total > len(pg["work_units"]):
+        print(style(f"  Showing {len(pg['work_units'])} of {total} Work Units", "2", color))
 
 
 def render_text(snap: dict[str, Any], clear: bool, color: bool = False, include_hc: bool = False) -> None:
@@ -63,6 +119,12 @@ def render_text(snap: dict[str, Any], clear: bool, color: bool = False, include_
     active = snap["active_workers"]
     active_str = style(f"ACTIVE: {active}", "1;32", color) if active else style("IDLE (0 active)", "2", color)
     banner = active_str
+    pg = snap.get("postgres")
+    if pg and not pg["error"]:
+        units = pg["counts"]["leased"] + pg["counts"]["running"]
+        if not active and units:
+            banner = "0 workers"
+        banner += " · " + style(f"ACTIVE WU: {units}", "1;33" if units else "2", color)
     if snap["attention"]:
         banner += " · " + style(f"ATTENTION: {len(snap['attention'])}", "1;31", color)
     print(f"{style('=== agent-fleet-ops Board', '1;36', color)} · {style(now, '2', color)} · {banner} ===")
@@ -112,6 +174,9 @@ def render_text(snap: dict[str, Any], clear: bool, color: bool = False, include_
     elif include_hc:
         print("\n" + style("HERDR-CORE (hc):", "1;35", color) + " " + style("0 active terminals", "2", color))
 
+    if pg:
+        render_postgres(pg, term_w, rule, color)
+
     task_w = max(24, term_w - 38)
     for q in snap["beads_queues"]:
         print("\n" + style(f"BEADS-Q · {q['repo']}:", "1;36", color))
@@ -137,6 +202,8 @@ def main() -> int:
     parser.add_argument("--repo", action="append", help="Repo name under ~/flakes-worktrees/<repo>/beads (repeatable)")
     parser.add_argument("--jsonl", default=None, help="Explicit path to .beads/issues.jsonl")
     parser.add_argument("--include-hc", action="store_true", help="Include herdr-core (hc) terminals")
+    parser.add_argument("--pg-dsn", default=os.environ.get("AFO_PG_DSN"),
+                        help="Show Postgres Work Units (defaults to AFO_PG_DSN)")
     parser.add_argument("--color", choices=COLOR_MODES, default="auto", help="ANSI colorization mode")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON snapshot once and exit")
     parser.add_argument("--interval", type=float, default=5.0, help="Refresh interval in seconds")

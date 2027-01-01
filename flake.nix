@@ -95,6 +95,16 @@
             python3 -B -m unittest tests/test_work_units.py -v
             touch $out
           '';
+          board-pg = pkgs.runCommand "afo-board-pg-tests" { nativeBuildInputs = [ pkgs.python3 pkgs.postgresql ]; } ''
+            cp -r ${./bin} bin
+            cp -r ${./afo} afo
+            cp -r ${./sql} sql
+            cp -r ${./tests} tests
+            chmod -R u+w bin tests
+            patchShebangs bin
+            python3 -B -m unittest tests/test_board_pg.py -v
+            touch $out
+          '';
           dst = pkgs.runCommand "afo-dst-tests" { nativeBuildInputs = [ pkgs.python3 pkgs.postgresql ]; } ''
             cd ${./.}
             python3 -B -m unittest tests/test_dst.py -v
