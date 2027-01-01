@@ -154,10 +154,16 @@ class PostgresWorkQueue:
         self._run_sql(sql, tuples_only=False)
         return spec.work_unit_id
 
-    def claim_next(self, node_id: str, *, lease_seconds: int = 300) -> LeasedWorkUnit | None:
-        """Atomically claim one eligible queued Work Unit matching node capabilities and capacity."""
+    def claim_next(
+        self, node_id: str, *, lease_seconds: int = 300, runtime: str | None = None
+    ) -> LeasedWorkUnit | None:
+        """Atomically claim one eligible queued Work Unit matching node capabilities and capacity.
+
+        If runtime is given, only Work Units of that runtime are eligible.
+        """
         node_q = _dollar_quote(node_id)
         secs = int(lease_seconds)
+        runtime_filter = f"AND w.runtime = {_dollar_quote(runtime)}" if runtime is not None else ""
         sql = f"""
         WITH locked_node AS (
           SELECT node_id, capabilities, free_ram_mb, active_slots, max_slots
@@ -170,6 +176,7 @@ class PostgresWorkQueue:
           FROM work_units w
           JOIN locked_node n ON true
           WHERE w.status = 'queued'
+            {runtime_filter}
             AND w.required_caps <@ n.capabilities
             AND w.min_ram_mb <= n.free_ram_mb
             AND n.active_slots < n.max_slots
