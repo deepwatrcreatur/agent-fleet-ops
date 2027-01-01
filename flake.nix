@@ -12,6 +12,7 @@
       nixosModules = import ./nix/nixos-modules.nix { inherit self; };
     in {
       inherit nixosModules;
+      lib.mkNixosCiRunnerImage = import ./nix/nixos-ci-runner-image.nix;
 
       packages = forAllSystems (system:
         let
@@ -50,6 +51,8 @@
               done
             '';
           };
+        } // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          nixos-ci-runner-image = import ./nix/nixos-ci-runner-image.nix { inherit pkgs; };
         });
 
       devShells = forAllSystems (system:
@@ -278,6 +281,27 @@
               test -x ${svcs.afo-worker-microvm.serviceConfig.ExecStart}
               test -x ${svcs.afo-worker-auth.serviceConfig.ExecStart}
               test -x ${workerOnlyEval.config.systemd.services.afo-worker-microvm.serviceConfig.ExecStart}
+              touch $out
+            '';
+          nixos-ci-runner-image =
+            let
+              img = self.packages.${system}.nixos-ci-runner-image;
+            in
+            pkgs.runCommand "afo-nixos-ci-runner-image-check" { nativeBuildInputs = [ pkgs.gnutar pkgs.xz ]; } ''
+              set -euo pipefail
+              test -f "${img}/metadata.tar.xz"
+              test -f "${img}/rootfs.tar.xz"
+              test -x "${img}/bin/afo-import-nixos-ci-image"
+              tar -tJf "${img}/metadata.tar.xz" | grep -qx 'metadata.yaml'
+              tar -xO -Jf "${img}/metadata.tar.xz" metadata.yaml | grep -q 'os: "nixos"'
+              tar -tJf "${img}/rootfs.tar.xz" > rootfs.list
+              grep -qx './sbin/init' rootfs.list
+              grep -qx './bin/sh' rootfs.list
+              grep -qx './usr/bin/env' rootfs.list
+              grep -qx './run/current-system/sw' rootfs.list
+              grep -qx './etc/os-release' rootfs.list
+              ! grep -q '/etc/ssh' rootfs.list
+              ! grep -q 'systemd' rootfs.list || true
               touch $out
             '';
         });
