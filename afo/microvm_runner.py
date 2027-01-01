@@ -102,7 +102,9 @@ def sandbox_config(spec: WorkUnitSpec, driver="auto") -> Sandbox:
         for x in binds
     ):
         raise WorkUnitError("ro_binds must be operator-approved absolute paths")
-    mounts = dict.fromkeys(([STORE] if Path(STORE).is_dir() else []) + binds)
+    # Incus images bring their own rootfs (and their own /nix/store on NixOS images);
+    # only mount host /nix/store into Incus when explicitly requested via ro_binds.
+    mounts = dict.fromkeys(([STORE] if selected != "incus" and Path(STORE).is_dir() else []) + binds)
     env = raw.get("env", {})
     if any("\0" in arg for step in spec.steps for arg in step.cmd):
         raise WorkUnitError("invalid command argument")

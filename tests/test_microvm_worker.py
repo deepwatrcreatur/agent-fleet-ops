@@ -104,6 +104,8 @@ class Worker(unittest.TestCase):
         self.assertIn("source=/nix/store", commands[2])
         self.assertIn("readonly=true", commands[2])
         self.assertIn("-i", commands[-2])
+        default_nixos = runner.build_incus_commands(self.config(driver="incus", guest_os="nixos"), self.cwd, self.spec.steps[0], "nix-test")
+        self.assertFalse(any("source=/nix/store" in cmd for cmd in default_nixos))
         with patch.object(subprocess, "run") as run:
             run.side_effect = [
                 subprocess.CompletedProcess(cmd, 9 if cmd == commands[-2] else 0) for cmd in commands
