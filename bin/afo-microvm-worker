@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Execute disposable Linux Work Units locally or from PostgreSQL."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+# ruff: noqa: E402
+# The afo package sits beside bin/ in a checkout, and in lib/python when installed.
+_root = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(p) for p in (_root, _root / "lib/python") if (p / "afo/__init__.py").is_file()]
+
+from afo.backends.postgres import PostgresWorkQueue
+from afo.microvm_runner import (
+    DRIVERS,
+    commands_for,
+    execute_microvm_work_unit,
+    parse_microvm_work_unit,
+    sandbox_config,
+)
+from afo.wasm_runner import rejected_receipt
+from afo.work_units import WorkUnitError, WorkUnitReceipt, WorkUnitSpec
+
+
+def _execute(spec: WorkUnitSpec, args: argparse.Namespace, log_dir: str) -> WorkUnitReceipt:
+    return execute_microvm_work_unit(
+        spec,
+        cwd=args.cwd,
+        log_dir=log_dir,
+        block_ref=args.block_ref,
+        emit_osc=args.osc7501,
+        driver=args.driver,
+    )
+
+
+def _log_dir(args: argparse.Namespace) -> str:
+    return args.log_dir or tempfile.mkdtemp(prefix="afo-microvm-logs-")
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    spec = parse_microvm_work_unit(json.loads(Path(args.spec).read_text()))
+    if args.dry_run:
+        config = sandbox_config(spec, args.driver)
+        print(
+            json.dumps(
+                {
+                    "driver": config.driver,
+                    "steps": [
+                        {"id": step.id, "commands": commands_for(config, Path("<workspace>"), step)}
+                        if step.kind == "exec"
+                        else {"id": step.id, "host_policy": True}
+                        for step in spec.steps
+                    ],
+                }
+            )
+        )
+        return 0
+    receipt = _execute(spec, args, _log_dir(args))
+    print(json.dumps(receipt.to_dict()))
+    return 0 if receipt.status == "succeeded" else 1
+
+
+def _cmd_pg_worker(args: argparse.Namespace) -> int:
+    queue = PostgresWorkQueue(args.dsn)
+    log_dir = _log_dir(args)
+    while True:
+        leased = queue.claim_next(args.node, lease_seconds=args.lease_seconds, runtime="nixos-microvm")
+        if leased is None:
+            if args.once:
+                print(json.dumps({"status": "idle", "node_id": args.node}))
+                return 0
+            time.sleep(args.poll_seconds)
+            continue
+
+        try:
+            if not sandbox_config(leased.spec, args.driver).ephemeral_copy:
+                raise WorkUnitError("queue requires ephemeral_copy")
+            receipt = _execute(leased.spec, args, log_dir)
+        except (ValueError, RuntimeError, OSError) as exc:
+            # Complete it anyway, so that it does not hold its lease and node slot.
+            receipt = rejected_receipt(leased.spec, type(exc).__name__, block_ref=args.block_ref)
+        committed = queue.complete(leased.work_unit_id, leased.fencing_token, receipt.to_dict())
+        out = {
+            "node_id": args.node,
+            "fencing_token": leased.fencing_token,
+            "committed": committed,
+            "receipt": receipt.to_dict(),
+        }
+        print(json.dumps(out), flush=True)
+        if args.once:
+            return 0 if (committed and receipt.status == "succeeded") else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--cwd", default=".", help="Source workspace")
+    common.add_argument("--driver", choices=DRIVERS, default="auto")
+    common.add_argument("--log-dir", default=None, help="Directory for full step logs (default: temp dir)")
+    common.add_argument(
+        "--block-ref",
+        default=os.environ.get("REX_BLOCK") or None,
+        help="Rex block ID prefix for log_ref (default: $REX_BLOCK)",
+    )
+    common.add_argument(
+        "--osc7501", action="store_true", help="Emit live OSC 7501 progress records to stderr"
+    )
+
+    p_run = sub.add_parser("run", parents=[common], help="Run a Linux Work Unit JSON spec locally")
+    p_run.add_argument("--spec", required=True, help="Path to Work Unit JSON file")
+    p_run.add_argument("--dry-run", action="store_true")
+    p_run.set_defaults(func=_cmd_run)
+
+    dsn_default = os.environ.get("AFO_PG_DSN")
+    p_wrk = sub.add_parser(
+        "pg-worker", parents=[common], help="Claim and run Linux Work Units from PostgreSQL"
+    )
+    p_wrk.add_argument(
+        "--dsn", default=dsn_default, required=dsn_default is None, help="PostgreSQL DSN (or AFO_PG_DSN)"
+    )
+    p_wrk.add_argument("--node", required=True, help="Registered node ID claiming work")
+    p_wrk.add_argument(
+        "--lease-seconds", type=int, default=300, help="Lease TTL; must exceed a unit's total timeouts"
+    )
+    p_wrk.add_argument("--poll-seconds", type=float, default=2.0, help="Idle poll interval when not --once")
+    p_wrk.add_argument("--once", action="store_true", help="Claim and run at most one Work Unit, then exit")
+    p_wrk.set_defaults(func=_cmd_pg_worker)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return int(args.func(args))
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"afo-microvm-worker: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
