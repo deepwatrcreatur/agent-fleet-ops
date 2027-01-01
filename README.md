@@ -25,6 +25,7 @@ flowchart TD
 | `bin/afo-osc7501-stream` | Translates headless agent streams (`claude`, `codex`, `agy`, `opencode`, `copilot`, `deepseek`, `generic`) into live human output + native **OSC 7501** (`Program Status Protocol`) records, lighting up Rex mobile/desktop badges, `vanducng/rexboard`, and `herdr-core` simultaneously. Transcripts are colored by event kind on a terminal (`--color=auto\|always\|never`, honors `NO_COLOR`). `--emit-resume` also reports how to resume the agent, as **OSC 7577**; see [`docs/osc7577.md`](docs/osc7577.md). |
 | `bin/afo-run` | Unified worker launcher: runs any supported agent (or `--cmd`) through `afo-osc7501-stream` in a Rex tab or a labelled `herdr-core` terminal (`--backend rex\|hc`), returning `--json` metadata. See [`docs/herdr-backend.md`](docs/herdr-backend.md). |
 | `bin/afo-exec-block` | Deterministic, zero-LLM Work Unit runner emitting compact JSON receipts + off-context `block_ref` logs + live OSC 7501, with an optional PostgreSQL (`pgwire` + `jsonb`) capability- and capacity-aware placement ledger (`sql/work_units.sql`). See [`docs/work-units.md`](docs/work-units.md). |
+| `bin/afo-dst` | Seeded Deterministic Simulation Testing (DST) harness hammering lease expiry, node churn, slot limits, and fencing tokens against the Work Unit state machine with optional PostgreSQL differential verification. See [`docs/dst.md`](docs/dst.md). |
 | `bin/afo-board` | Repo-agnostic live oversight board joining Rex typed RPCs (`program_status`, `process`), optional `herdr-core` (`hc`) terminals (`--include-hc`), and your `beads-q` queue (`~/flakes-worktrees/<repo>/beads/.beads/issues.jsonl`). |
 | `scripts/render_queue.py` | Reusable one-way generator projecting `beads-queue:.beads/issues.jsonl` + linked PRs (`Bead: <id>`) into a static GitHub Pages Markdown table at build time (zero bot commits on `main`). |
 | `scripts/sync_beads_to_github.py` | Reusable `beads-queue` hygiene validator (duplicate IDs, dangling deps, cycles) + idempotent one-way status/gate label sync to mirrored GitHub Issues (`external_ref: gh-<N>`). |
@@ -42,6 +43,7 @@ The `bin/afo-*` tools are thin wrappers around an importable, stdlib-only Python
 | `afo/backends/rex.py`, `herdr.py` | Collect workers from, and launch them in, Rex or `herdr-core` |
 | `afo/backends/beads.py` | `beads-q` JSONL reader |
 | `afo/work_units.py`, `afo/backends/postgres.py` | Typed Work Unit runner (`exec`/`policy` steps, compact receipts) and PostgreSQL (`pgwire` + `jsonb`) placement/fencing ledger |
+| `afo/dst.py` | Virtual-clock seeded DST simulator, invariant checker, and PostgreSQL differential verifier |
 
 ## Quickstart
 
