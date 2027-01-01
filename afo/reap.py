@@ -11,7 +11,9 @@ stays until someone closes it. A window is reaped only when all of these hold:
 - it holds exactly one block, so closing it closes nothing else;
 - that block's process has exited (Rex reports a `last_exit`);
 - the bead is `closed` in one of the queues given (a bead that is missing,
-  open, blocked or deferred keeps its window).
+  open, blocked or deferred keeps its window). The worker's own repo's queue
+  is used when it was given; otherwise the id must have one status across
+  the queues, so the same id in two repos is never conflated.
 
 The transcript is written before the close, and a window whose transcript
 could not be written stays open. See docs/board-reap.md.
@@ -45,11 +47,28 @@ def parse_label(label: str) -> tuple[str, str] | None:
     return None
 
 
-def bead_statuses(queues: list[dict[str, Any]]) -> dict[str, str]:
-    return {str(b["id"]): str(b["status"]) for q in queues for b in q.get("beads", []) if b.get("id")}
+def bead_statuses(queues: list[dict[str, Any]]) -> dict[str, dict[str, str]]:
+    """bead id -> {queue repo: status}, so the same id in two queues is not conflated."""
+    out: dict[str, dict[str, str]] = {}
+    for q in queues:
+        for b in q.get("beads", []):
+            if b.get("id"):
+                out.setdefault(str(b["id"]), {})[str(q.get("repo") or "")] = str(b["status"])
+    return out
 
 
-def decide(worker: dict[str, Any], statuses: dict[str, str]) -> tuple[str, str]:
+def bead_status(statuses: dict[str, dict[str, str]], repo: str, bead: str) -> tuple[str | None, str]:
+    """(status, why) for the worker's bead: its own repo's queue first, else an unambiguous match."""
+    by_repo = statuses.get(bead) or {}
+    if repo in by_repo:
+        return by_repo[repo], ""
+    found = set(by_repo.values())
+    if len(found) > 1:
+        return None, f"bead {bead} has different statuses in the queues given"
+    return (found.pop() if found else None), ""
+
+
+def decide(worker: dict[str, Any], statuses: dict[str, dict[str, str]]) -> tuple[str, str]:
     """('reap' | 'keep', reason) for one worker window."""
     parsed = parse_label(str(worker.get("tab", "")))
     if not parsed:
@@ -57,14 +76,16 @@ def decide(worker: dict[str, Any], statuses: dict[str, str]) -> tuple[str, str]:
     bead, _ = parsed
     # GOTCHA: a label can be set by hand with `afo-run --name`, so it is only a claim.
     # WHY: the record id afo-run emits carries the bead it was really launched with.
-    record_id = str(worker.get("record_id") or "")
-    if record_id.rsplit("/", 1)[-1] != bead or "/" not in record_id:
+    repo, _, record_bead = str(worker.get("record_id") or "").rpartition("/")
+    if not repo or record_bead != bead:
         return "keep", f"worker's status record does not name bead {bead}"
     if worker.get("blocks_in_window", 1) != 1:
         return "keep", "window holds more than one block"
     if worker.get("running") or worker.get("exit_code") is None:
         return "keep", "process has not exited"
-    status = statuses.get(bead)
+    status, why = bead_status(statuses, repo, bead)
+    if why:
+        return "keep", why
     if status is None:
         return "keep", f"bead {bead} is not in the queues given"
     if status != "closed":

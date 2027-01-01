@@ -72,6 +72,20 @@ class DecideTest(unittest.TestCase):
         self.check(worker("afo-9mp-claude", record_id=None), "keep", "does not name bead")
         self.check(worker("afo-9mp-claude", record_id="afo-9mp"), "keep", "does not name bead")
 
+    def test_same_bead_id_in_two_queues_is_not_conflated(self) -> None:
+        statuses = reap.bead_statuses([
+            {"repo": "repo-a", "beads": [{"id": "afo-9mp", "status": "in_progress"}]},
+            {"repo": "repo-b", "beads": [{"id": "afo-9mp", "status": "closed"}]},
+        ])
+        # The worker's own repo decides, whichever queue comes last.
+        got, reason = reap.decide(worker("afo-9mp-claude", record_id="repo-a/afo-9mp"), statuses)
+        self.assertEqual((got, "in_progress" in reason), ("keep", True), reason)
+        got, _ = reap.decide(worker("afo-9mp-claude", record_id="repo-b/afo-9mp"), statuses)
+        self.assertEqual(got, "reap")
+        # A repo not among the queues, with conflicting statuses: keep.
+        got, reason = reap.decide(worker("afo-9mp-claude", record_id="repo-c/afo-9mp"), statuses)
+        self.assertEqual((got, "different statuses" in reason), ("keep", True), reason)
+
     def test_plan_skips_sessions_rex_could_not_read(self) -> None:
         sessions = [{"session": "gone", "error": "not found", "workers": [worker("afo-9mp-claude")]},
                     {"session": "s", "host": "local", "workers": [worker("afo-9mp-claude"), worker("Board2")]}]
