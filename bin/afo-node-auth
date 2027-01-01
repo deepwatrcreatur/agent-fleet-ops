@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Ed25519 node identity and signed Work Unit receipts over PostgreSQL.
+
+A worker's node ID is the public half of its key file (the same 64-hex value as
+an iroh NodeId), not an unverified string. Key files may be PEM (from `keygen`)
+or the hex seed files written by `afo-iroh keygen`.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+# The afo package sits beside bin/ in a checkout, and in lib/python when installed.
+_root = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(p) for p in (_root, _root / "lib/python") if (p / "afo/__init__.py").is_file()]
+
+from afo.backends.postgres import PostgresError
+from afo.node_auth import (
+    AuthenticatedWorkQueue,
+    NodeAuthError,
+    OpensslError,
+    generate_keypair,
+    public_key_hex,
+)
+from afo.work_units import WorkUnitError, execute_work_unit
+
+
+def _cmd_keygen(args: argparse.Namespace) -> int:
+    print(json.dumps({"node_id": generate_keypair(args.out), "key_path": args.out}))
+    return 0
+
+
+def _cmd_node_id(args: argparse.Namespace) -> int:
+    print(public_key_hex(args.key))
+    return 0
+
+
+def _cmd_pg_init(args: argparse.Namespace) -> int:
+    AuthenticatedWorkQueue(args.dsn).init_schema()
+    print(json.dumps({"status": "ok"}))
+    return 0
+
+
+def _cmd_pg_register(args: argparse.Namespace) -> int:
+    node_id = AuthenticatedWorkQueue(args.dsn).register_authenticated_node(
+        args.key,
+        capabilities=args.cap,
+        free_ram_mb=args.ram_mb,
+        max_slots=args.max_slots,
+        meta=json.loads(args.meta) if args.meta else None,
+    )
+    print(json.dumps({"status": "ok", "node_id": node_id, "capabilities": args.cap}))
+    return 0
+
+
+def _cmd_pg_verify(args: argparse.Namespace) -> int:
+    queue = AuthenticatedWorkQueue(args.dsn)
+    verdict = {"work_unit_id": args.id, "valid": True}
+    try:
+        queue.verify_stored_receipt(args.id)
+    except OpensslError:
+        raise  # could not check, which is not the same as invalid
+    except NodeAuthError as exc:
+        verdict.update(valid=False, reason=str(exc))
+    else:
+        verdict["node_id"] = queue.queue.list_work_units(args.id)[0]["node_id"]
+    print(json.dumps(verdict))
+    return 0 if verdict["valid"] else 1
+
+
+def _cmd_pg_worker(args: argparse.Namespace) -> int:
+    queue = AuthenticatedWorkQueue(args.dsn)
+    node_id = public_key_hex(args.key)
+    log_dir = Path(args.log_dir) if args.log_dir else Path(tempfile.mkdtemp(prefix="afo-wu-logs-"))
+    while True:
+        leased = queue.claim_next(args.key, lease_seconds=args.lease_seconds)
+        if leased is None:
+            if args.once:
+                print(json.dumps({"status": "idle", "node_id": node_id}))
+                return 0
+            time.sleep(args.poll_seconds)
+            continue
+
+        receipt = execute_work_unit(
+            leased.spec,
+            cwd=args.cwd,
+            log_dir=log_dir,
+            block_ref=args.block_ref or os.environ.get("REX_BLOCK") or None,
+            emit_osc=args.osc7501,
+        )
+        committed = queue.complete_signed(
+            args.key, leased.work_unit_id, leased.fencing_token, receipt.to_dict()
+        )
+        print(json.dumps({
+            "node_id": node_id,
+            "fencing_token": leased.fencing_token,
+            "committed": committed,
+            "receipt": receipt.to_dict(),
+        }, indent=2), flush=True)
+        if args.once:
+            return 0 if (committed and receipt.status == "succeeded") else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    dsn_default = os.environ.get("AFO_PG_DSN")
+
+    def add(name: str, func, help_text: str, *, dsn: bool = False, key: bool = False) -> argparse.ArgumentParser:
+        p = sub.add_parser(name, help=help_text)
+        if dsn:
+            p.add_argument("--dsn", default=dsn_default, required=dsn_default is None,
+                           help="PostgreSQL DSN (or AFO_PG_DSN)")
+        if key:
+            p.add_argument("--key", required=True, help="Ed25519 private key file (PEM or afo-iroh seed)")
+        p.set_defaults(func=func)
+        return p
+
+    p_gen = add("keygen", _cmd_keygen, "Create a 0600 Ed25519 PEM key and print its node ID")
+    p_gen.add_argument("--out", required=True, help="Key file to create (never overwritten)")
+
+    add("node-id", _cmd_node_id, "Print the 64-hex node ID of a key file", key=True)
+
+    add("pg-init", _cmd_pg_init, "Apply sql/work_units.sql and sql/node_auth.sql", dsn=True)
+
+    p_reg = add("pg-register", _cmd_pg_register, "Register or heartbeat the key's node", dsn=True, key=True)
+    p_reg.add_argument("--cap", action="append", default=[], help="Capability tag (repeatable)")
+    p_reg.add_argument("--ram-mb", type=int, required=True, help="Available RAM in MiB")
+    p_reg.add_argument("--max-slots", type=int, default=4, help="Maximum concurrent Work Units")
+    p_reg.add_argument("--meta", default=None, help="Optional JSON object stored in nodes.meta_json")
+
+    p_ver = add("pg-verify", _cmd_pg_verify,
+                "Verify a stored receipt (exit 0 valid, 1 invalid or unsigned, 2 could not check)", dsn=True)
+    p_ver.add_argument("--id", required=True, help="work_unit_id to verify")
+
+    p_wrk = add("pg-worker", _cmd_pg_worker, "Claim, execute and sign Work Units as the key's node", dsn=True, key=True)
+    p_wrk.add_argument("--cwd", default=".", help="Working directory for step execution")
+    p_wrk.add_argument("--log-dir", default=None, help="Directory for full step logs")
+    p_wrk.add_argument("--block-ref", default=None, help="Rex block ID prefix for log_ref (default: $REX_BLOCK)")
+    p_wrk.add_argument("--lease-seconds", type=int, default=300, help="Lease TTL in seconds")
+    p_wrk.add_argument("--poll-seconds", type=float, default=2.0, help="Idle poll interval when not --once")
+    p_wrk.add_argument("--once", action="store_true", help="Claim and execute at most one Work Unit, then exit")
+    p_wrk.add_argument("--osc7501", action="store_true", help="Emit live OSC 7501 progress records to stderr")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return int(args.func(args))
+    except (NodeAuthError, WorkUnitError, PostgresError, OSError, json.JSONDecodeError) as exc:
+        print(f"afo-node-auth: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

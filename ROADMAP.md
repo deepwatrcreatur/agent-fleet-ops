@@ -33,12 +33,12 @@ Proves the transactional `pgwire` + `jsonb` scheduling contract, multi-runtime w
 - [x] **Live control-plane board:** `afo-board --pg-dsn` / `AFO_PG_DSN` showing registered nodes, slots, and `work_units`.
 - [x] **Packaging & shared agent skill:** Nix flake (`x86_64-linux`, `aarch64-linux`, `x86_64-darwin`, `aarch64-darwin`), 11 hermetic `nix flake check` checks, `skills/agent-fleet-ops/SKILL.md`.
 
-### Milestone 2 — Cryptographic `iroh` identity, real microVM executor & chaos lab (**Next**)
+### Milestone 2 — Cryptographic `iroh` identity, real microVM executor & chaos lab (**In progress**)
 Moves from single-host / trusted-LAN verification to real multi-host cryptographic identity, KVM/Incus isolation, and hardware-level fault injection.
 
-- [ ] **Cryptographic node identity (`nodes.node_id = iroh Ed25519 NodeId`):** tunnel `pgwire` and Rex control traffic through `afo-iroh` so workers authenticate cryptographically rather than passing unverified `--node` strings; sign receipts/heartbeats for SPIFFE-grade provenance without SPIRE or Kubernetes.
-- [ ] **Linux/NixOS microVM executor (`afo-microvm-worker`):** claim `runtime = "nixos-microvm"` Work Units, boot an ephemeral stripped virtio-only NixOS microVM (or Incus instance) with shared read-only `/nix/store` + ephemeral git worktree overlay, run `afo-exec-block` inside, and return the fenced `jsonb` receipt.
-- [ ] **Multi-desktop rollout (`nix-clan-homelab` `nch-qmj8`):** deploy `inputs.agent-fleet-ops`, shared skill, and global `AFO.md` rules declaratively across shared NixOS workstation profiles and `x86_64-darwin` macOS desktops.
+- [x] **Cryptographic node identity (`nodes.node_id = iroh Ed25519 NodeId`):** `afo-node-auth` + `sql/node_auth.sql` bind worker registration and signed Work Unit receipts to Ed25519 / `afo-iroh` `NodeId` keys with impersonation rejection and post-commit tamper detection (`afo-7w9`).
+- [x] **Linux/NixOS microVM executor (`afo-microvm-worker`):** claims `runtime = "nixos-microvm"` Work Units across `bwrap`, `incus` (NixOS/Ubuntu CoW guests), and `microvm.nix` drivers with deny-by-default networking, zero standing secrets, read-only `/nix/store`, and out-of-guest sealing (`afo-1ns`).
+- [ ] **Multi-desktop rollout (`nix-clan-homelab` `nch-qmj8`, PR #317 open):** deploy `inputs.agent-fleet-ops`, shared skill, and global `AFO.md` rules declaratively across shared NixOS workstation profiles and `x86_64-darwin` macOS desktops.
 - [ ] **Proxmox + NixOS/Incus chaos lab (`nix-clan-homelab` `nch-p1gl`):** deploy a live PostgreSQL control-plane VM + heterogeneous Incus workers (`wasm`, `beam`, `nixos-microvm`) and verify hard power-off and `tc netem` partition failover with zero duplicate commits.
 
 ### Milestone 3 — Long-running services, credential broker & HTTPS ingress (the Kubernetes replacement bridge)

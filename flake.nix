@@ -31,7 +31,9 @@
               cp bin/afo-wasm-worker $out/bin/afo-wasm-worker
               cp bin/afo-beam-worker $out/bin/afo-beam-worker
               cp bin/afo-microvm-worker $out/bin/afo-microvm-worker
+              cp bin/afo-node-auth $out/bin/afo-node-auth
               cp sql/work_units.sql $out/share/agent-fleet-ops/sql/work_units.sql
+              cp sql/node_auth.sql $out/share/agent-fleet-ops/sql/node_auth.sql
               cp -r skills/agent-fleet-ops $out/share/agent-fleet-ops/skills/agent-fleet-ops
               cp -r beam-worker/lib $out/share/agent-fleet-ops/beam-worker/lib
               cp beam-worker/mix.exs $out/share/agent-fleet-ops/beam-worker/mix.exs
@@ -77,7 +79,7 @@
           # The installed tools must find the afo package on their own.
           installed = pkgs.runCommand "afo-installed-tools" { } ''
             cd ${self.packages.${system}.default}/bin
-            for tool in afo-osc7501-stream afo-board afo-run afo-exec-block afo-dst afo-wasm-worker afo-beam-worker afo-microvm-worker; do ./$tool --help; done
+            for tool in afo-osc7501-stream afo-board afo-run afo-exec-block afo-dst afo-wasm-worker afo-beam-worker afo-microvm-worker afo-node-auth; do ./$tool --help; done
             touch $out
           '';
           syntax = pkgs.runCommand "afo-python-syntax" { nativeBuildInputs = [ pkgs.python3 ]; } ''
@@ -91,6 +93,7 @@
               ${./bin/afo-wasm-worker} \
               ${./bin/afo-beam-worker} \
               ${./bin/afo-microvm-worker} \
+              ${./bin/afo-node-auth} \
               ${./scripts/render_queue.py} \
               ${./scripts/sync_beads_to_github.py} \
               ${./afo}/*.py ${./afo/backends}/*.py
@@ -111,6 +114,18 @@
             chmod -R u+w bin tests
             patchShebangs bin
             python3 -B -m unittest tests/test_microvm_worker.py -v
+            touch $out
+          '';
+          node-auth = pkgs.runCommand "afo-node-auth-tests" {
+            nativeBuildInputs = [ pkgs.python3 pkgs.postgresql pkgs.openssl ];
+          } ''
+            cp -r ${./bin} bin
+            cp -r ${./afo} afo
+            cp -r ${./sql} sql
+            cp -r ${./tests} tests
+            chmod -R u+w bin tests
+            patchShebangs bin
+            python3 -B -m unittest tests/test_node_auth.py -v
             touch $out
           '';
           board-pg = pkgs.runCommand "afo-board-pg-tests" { nativeBuildInputs = [ pkgs.python3 pkgs.postgresql ]; } ''

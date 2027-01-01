@@ -29,6 +29,7 @@ flowchart TD
 | `bin/afo-wasm-worker` | Wasm Work Unit executor (`wasmtime` + WASI deny-by-default directory/env isolation, fuel & memory limits) claiming `runtime = 'wasm'` jobs over PostgreSQL `pgwire` and emitting compact `jsonb` receipts + OSC 7501. See [`docs/wasm-worker.md`](docs/wasm-worker.md). |
 | `bin/afo-beam-worker` | BEAM/OTP Work Unit executor (`beam-worker/`, Elixir/OTP `rest_for_one` infrastructure + `:temporary` `Task.Supervisor` children) claiming `runtime = 'beam'` jobs over PostgreSQL `pgwire` with fenced `jsonb` receipts and OSC 7501. See [`docs/beam-worker.md`](docs/beam-worker.md). |
 | `bin/afo-microvm-worker` | Disposable Linux CI Work Unit executor (`bwrap`, `incus`, `microvm.nix` drivers; NixOS/Ubuntu guests; deny-by-default network, zero standing secrets, read-only `/nix/store`, out-of-guest sealing) claiming `runtime = 'nixos-microvm'` jobs over PostgreSQL `pgwire`. See [`docs/microvm-worker.md`](docs/microvm-worker.md). |
+| `bin/afo-node-auth` | Cryptographic Ed25519 / `iroh` `NodeId` identity & signed Work Unit receipts (`sql/node_auth.sql`, impersonation rejection, post-commit tamper detection) over PostgreSQL `pgwire`. See [`docs/node-auth.md`](docs/node-auth.md). |
 | `bin/afo-board` | Repo-agnostic live oversight board joining Rex typed RPCs (`program_status`, `process`), optional `herdr-core` (`hc`) terminals (`--include-hc`), and your `beads-q` queue (`~/flakes-worktrees/<repo>/beads/.beads/issues.jsonl`). |
 | `scripts/render_queue.py` | Reusable one-way generator projecting `beads-queue:.beads/issues.jsonl` + linked PRs (`Bead: <id>`) into a static GitHub Pages Markdown table at build time (zero bot commits on `main`). |
 | `scripts/sync_beads_to_github.py` | Reusable `beads-queue` hygiene validator (duplicate IDs, dangling deps, cycles) + idempotent one-way status/gate label sync to mirrored GitHub Issues (`external_ref: gh-<N>`). |
@@ -49,6 +50,7 @@ The `bin/afo-*` tools are thin wrappers around an importable, stdlib-only Python
 | `afo/dst.py` | Virtual-clock seeded DST simulator, invariant checker, and PostgreSQL differential verifier |
 | `afo/wasm_runner.py` | `wasmtime` WASI capability/fuel-bounded Work Unit executor for `runtime = 'wasm'` |
 | `afo/microvm_runner.py` | Disposable Linux CI sandbox runner (`bwrap`/`incus`/`microvm` drivers) with out-of-guest sealing for `runtime = 'nixos-microvm'` |
+| `afo/node_auth.py` | Ed25519 / `iroh` `NodeId` keypair derivation, domain-separated envelope signing/verification, and `AuthenticatedWorkQueue` |
 
 ## Quickstart
 
