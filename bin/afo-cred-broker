@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Out-of-guest NodeId-authenticated credential broker CLI."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+_root = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(p) for p in (_root, _root / "lib/python") if (p / "afo/__init__.py").is_file()]
+
+from afo.credential_broker import BrokerError, CredentialBroker, make_signed_request
+from afo.node_auth import NodeAuthError
+
+
+def _cmd_request(args: argparse.Namespace) -> int:
+    req = make_signed_request(args.key, args.scope, ttl_s=args.ttl)
+    print(json.dumps(req))
+    return 0
+
+
+def _cmd_issue(args: argparse.Namespace) -> int:
+    policy = json.loads(Path(args.policy).read_text(encoding="utf-8"))
+    req = json.loads(Path(args.request).read_text(encoding="utf-8"))
+    broker = CredentialBroker(args.broker_key, policy)
+    print(json.dumps(broker.issue(req)))
+    return 0
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    claims = CredentialBroker.verify_token(
+        args.token,
+        broker_node_id=args.broker_node_id,
+        required_scope=args.scope,
+    )
+    print(json.dumps({"valid": True, "claims": claims}))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_req = sub.add_parser("request", help="Sign a credential request with a worker's Ed25519/iroh key")
+    p_req.add_argument("--key", required=True)
+    p_req.add_argument("--scope", required=True)
+    p_req.add_argument("--ttl", type=int, default=300)
+    p_req.set_defaults(func=_cmd_request)
+
+    p_iss = sub.add_parser("issue", help="Verify a signed request against policy and issue a scoped token")
+    p_iss.add_argument("--broker-key", required=True)
+    p_iss.add_argument("--policy", required=True)
+    p_iss.add_argument("--request", required=True)
+    p_iss.set_defaults(func=_cmd_issue)
+
+    p_ver = sub.add_parser("verify", help="Verify a broker-issued short-lived token")
+    p_ver.add_argument("--broker-node-id", required=True)
+    p_ver.add_argument("--token", required=True)
+    p_ver.add_argument("--scope", default=None)
+    p_ver.set_defaults(func=_cmd_verify)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return int(args.func(args))
+    except (BrokerError, NodeAuthError, ValueError, KeyError, OSError) as exc:
+        print(f"afo-cred-broker: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

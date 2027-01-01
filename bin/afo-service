@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Manage declarative long-running services on the agent-fleet-ops PostgreSQL control plane."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+_root = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(p) for p in (_root, _root / "lib/python") if (p / "afo/__init__.py").is_file()]
+
+from afo.backends.postgres import PostgresError
+from afo.services import ServiceReconciler
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    ServiceReconciler(args.dsn).init_schema()
+    print(json.dumps({"status": "ok"}))
+    return 0
+
+
+def _cmd_apply(args: argparse.Namespace) -> int:
+    spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    res = ServiceReconciler(args.dsn).apply_service(
+        spec["service_id"],
+        desired_replicas=int(spec["desired_replicas"]),
+        runtime=spec["runtime"],
+        spec=spec.get("spec") or {},
+        required_caps=spec.get("required_caps") or (),
+        min_ram_mb=int(spec.get("min_ram_mb", 256)),
+    )
+    print(json.dumps(res))
+    return 0
+
+
+def _cmd_reconcile(args: argparse.Namespace) -> int:
+    diff = ServiceReconciler(args.dsn).reconcile_once(lease_seconds=args.lease_seconds)
+    print(json.dumps(diff))
+    return 0
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    rows = ServiceReconciler(args.dsn).list_services(args.service)
+    print(json.dumps(rows, indent=2))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    dsn_default = os.environ.get("AFO_PG_DSN")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add(name: str, fn, help_text: str):
+        p = sub.add_parser(name, help=help_text)
+        p.add_argument("--dsn", default=dsn_default, required=dsn_default is None, help="PostgreSQL DSN (or AFO_PG_DSN)")
+        p.set_defaults(func=fn)
+        return p
+
+    add("init", _cmd_init, "Apply sql/work_units.sql and sql/services.sql")
+    p_apply = add("apply", _cmd_apply, "Upsert a declarative service spec JSON")
+    p_apply.add_argument("--spec", required=True, help="Path to service spec JSON")
+
+    p_rec = add("reconcile", _cmd_reconcile, "Run one desired-state reconciliation pass")
+    p_rec.add_argument("--lease-seconds", type=int, default=60)
+
+    p_st = add("status", _cmd_status, "Show desired vs. active instances")
+    p_st.add_argument("--service", default=None)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return int(args.func(args))
+    except (PostgresError, ValueError, KeyError, OSError) as exc:
+        print(f"afo-service: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

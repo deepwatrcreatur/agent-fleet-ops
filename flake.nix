@@ -36,8 +36,11 @@
               cp bin/afo-beam-worker $out/bin/afo-beam-worker
               cp bin/afo-microvm-worker $out/bin/afo-microvm-worker
               cp bin/afo-node-auth $out/bin/afo-node-auth
+              cp bin/afo-service $out/bin/afo-service
+              cp bin/afo-cred-broker $out/bin/afo-cred-broker
               cp sql/work_units.sql $out/share/agent-fleet-ops/sql/work_units.sql
               cp sql/node_auth.sql $out/share/agent-fleet-ops/sql/node_auth.sql
+              cp sql/services.sql $out/share/agent-fleet-ops/sql/services.sql
               cp -r skills/agent-fleet-ops $out/share/agent-fleet-ops/skills/agent-fleet-ops
               cp -r beam-worker/lib $out/share/agent-fleet-ops/beam-worker/lib
               cp beam-worker/mix.exs $out/share/agent-fleet-ops/beam-worker/mix.exs
@@ -85,8 +88,8 @@
           # The installed tools must find the afo package and packaged SQL schemas on their own.
           installed = pkgs.runCommand "afo-installed-tools" { nativeBuildInputs = [ pkgs.python3 ]; } ''
             cd ${self.packages.${system}.default}/bin
-            for tool in afo-osc7501-stream afo-board afo-run afo-exec-block afo-dst afo-wasm-worker afo-beam-worker afo-microvm-worker afo-node-auth; do ./$tool --help; done
-            python3 -c 'import sys; sys.path.insert(0, "${self.packages.${system}.default}/lib/python"); from afo.backends.postgres import default_schema_path; p = default_schema_path(); assert p.is_file() and p.with_name("node_auth.sql").is_file(), p'
+            for tool in afo-osc7501-stream afo-board afo-run afo-exec-block afo-dst afo-wasm-worker afo-beam-worker afo-microvm-worker afo-node-auth afo-service afo-cred-broker; do ./$tool --help; done
+            python3 -c 'import sys; sys.path.insert(0, "${self.packages.${system}.default}/lib/python"); from afo.backends.postgres import default_schema_path; p = default_schema_path(); assert p.is_file() and p.with_name("node_auth.sql").is_file() and p.with_name("services.sql").is_file(), p'
             touch $out
           '';
           syntax = pkgs.runCommand "afo-python-syntax" { nativeBuildInputs = [ pkgs.python3 ]; } ''
@@ -101,6 +104,8 @@
               ${./bin/afo-beam-worker} \
               ${./bin/afo-microvm-worker} \
               ${./bin/afo-node-auth} \
+              ${./bin/afo-service} \
+              ${./bin/afo-cred-broker} \
               ${./scripts/render_queue.py} \
               ${./scripts/sync_beads_to_github.py} \
               ${./afo}/*.py ${./afo/backends}/*.py
@@ -181,6 +186,16 @@
             chmod -R u+w bin tests
             patchShebangs bin
             python3 -m unittest tests/test_herdr_backend.py -v
+            touch $out
+          '';
+          services = pkgs.runCommand "afo-services-tests" { nativeBuildInputs = [ pkgs.python3 pkgs.postgresql ]; } ''
+            cd ${./.}
+            python3 -B -m unittest tests/test_services.py -v
+            touch $out
+          '';
+          credential-broker = pkgs.runCommand "afo-credential-broker-tests" { nativeBuildInputs = [ pkgs.python3 pkgs.openssl ]; } ''
+            cd ${./.}
+            python3 -B -m unittest tests/test_credential_broker.py -v
             touch $out
           '';
         } // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
