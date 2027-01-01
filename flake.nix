@@ -195,14 +195,14 @@
                     services.afo-worker.instances = {
                       wasm = {
                         runtime = "wasm";
-                        dsn = "postgresql:///afo_control?host=/run/postgresql";
+                        dsn = "postgresql:///afo?host=/run/postgresql";
                         capabilities = [ system "wasm-component" ];
                         ramMb = 1024;
                         maxSlots = 4;
                       };
                       beam = {
                         runtime = "beam";
-                        dsn = "postgresql:///afo_control?host=/run/postgresql";
+                        dsn = "postgresql:///afo?host=/run/postgresql";
                         capabilities = [ system "beam" ];
                         ramMb = 1024;
                         maxSlots = 2;
@@ -210,6 +210,7 @@
                       microvm = {
                         runtime = "nixos-microvm";
                         microvmDriver = "incus";
+                        extraGroups = [ "incus-admin" ];
                         dsnFile = "/run/secrets/afo-dsn";
                         capabilities = [ system "nixos-microvm" "incus-kvm" ];
                         ramMb = 8192;
@@ -228,10 +229,40 @@
                   }
                 ];
               };
+              workerOnlyEval = nixpkgs.lib.nixosSystem {
+                inherit system;
+                modules = [
+                  nixosModules.worker
+                  {
+                    boot.loader.grub.enable = false;
+                    fileSystems."/" = { device = "/dev/vda"; fsType = "ext4"; };
+                    networking.hostName = "afo-worker-only";
+                    system.stateVersion = "25.05";
+                    services.afo-worker.instances = {
+                      wasm = {
+                        runtime = "wasm";
+                        dsnFile = "/run/secrets/afo-dsn";
+                      };
+                      microvm = {
+                        runtime = "nixos-microvm";
+                        microvmDriver = "incus";
+                        extraGroups = [ "incus-admin" ];
+                        dsnFile = "/run/secrets/afo-dsn";
+                      };
+                    };
+                  }
+                ];
+              };
               svcs = eval.config.systemd.services;
               timers = eval.config.systemd.timers;
+              failedAssertions = cfg: builtins.filter (a: !a.assertion) cfg.assertions;
             in
+            assert failedAssertions eval.config == [ ];
+            assert failedAssertions workerOnlyEval.config == [ ];
             assert eval.config.services.postgresql.enable;
+            assert builtins.elem "incus-admin" eval.config.users.users.afo-worker.extraGroups;
+            assert builtins.elem "incus-admin" workerOnlyEval.config.users.users.afo-worker.extraGroups;
+            assert workerOnlyEval.config.systemd.services.afo-worker-wasm.after == [ "network-online.target" ];
             assert svcs ? afo-control-plane-init;
             assert timers ? afo-lease-reclaim;
             assert svcs ? afo-worker-wasm;
@@ -245,6 +276,7 @@
               test -x ${svcs.afo-worker-beam.serviceConfig.ExecStart}
               test -x ${svcs.afo-worker-microvm.serviceConfig.ExecStart}
               test -x ${svcs.afo-worker-auth.serviceConfig.ExecStart}
+              test -x ${workerOnlyEval.config.systemd.services.afo-worker-microvm.serviceConfig.ExecStart}
               touch $out
             '';
         });

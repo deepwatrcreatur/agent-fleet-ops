@@ -60,8 +60,8 @@ let
 
         databaseName = lib.mkOption {
           type = lib.types.str;
-          default = "afo_control";
-          description = "PostgreSQL database name holding nodes, work_units, and work_unit_events.";
+          default = "afo";
+          description = "PostgreSQL database name holding nodes, work_units, and work_unit_events (must match databaseUser when enablePostgresql = true due to NixOS ensureDBOwnership).";
         };
 
         databaseUser = lib.mkOption {
@@ -361,14 +361,13 @@ let
           message = "services.afo-worker.instances.${name} must set exactly one of dsn or dsnFile";
         }) enabledInstances;
 
-        users.users = lib.mapAttrs' (
-          _: inst:
-          lib.nameValuePair inst.user {
+        users.users = lib.mapAttrs (
+          user: insts: {
             isSystemUser = true;
-            group = inst.user;
-            extraGroups = inst.extraGroups;
+            group = user;
+            extraGroups = lib.unique (lib.concatMap (i: i.extraGroups) insts);
           }
-        ) enabledInstances;
+        ) (lib.groupBy (inst: inst.user) (lib.attrValues enabledInstances));
 
         users.groups = lib.mapAttrs' (_: inst: lib.nameValuePair inst.user { }) enabledInstances;
 
@@ -380,7 +379,9 @@ let
             after = [
               "network-online.target"
             ]
-            ++ lib.optionals config.services.afo-control-plane.enable [ "afo-control-plane-init.service" ];
+            ++ lib.optionals (config.services.afo-control-plane.enable or false) [
+              "afo-control-plane-init.service"
+            ];
             wants = [ "network-online.target" ];
             serviceConfig = {
               User = inst.user;
