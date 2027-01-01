@@ -74,7 +74,7 @@ afo-run --backend rex --session myrepo --harness codex --bead myrepo-2 --prompt-
 afo-board --session darwinbox --repo darwinbox --include-hc
 ```
 
-## Planned tracks (see `beads-q ready`)
+## Planned tracks (see [`ROADMAP.md`](ROADMAP.md) & `beads-q ready`)
 
 1. **Multi-harness verification:** end-to-end stream adapters and tests for `agy`, `opencode` (including free-model tiers), `copilot`, and `nix-deepseek-harness`.
 2. **`iroh` QUIC transport shim:** roaming-safe, zero-Tailscale/zero-Cloudflare P2P + encrypted-relay transport (QUIC connection migration on 1-bar mobile connectivity) usable underneath Rex, T3 Code, or custom bridges.
