@@ -29,6 +29,8 @@ from afo.work_units import (
 DRIVERS = ("auto", "bwrap", "incus", "microvm")
 STORE = "/nix/store"
 SYSTEM = "/run/current-system/sw"
+# Exit code recorded for a step whose Incus guest never became ready.
+GUEST_NOT_READY = 125
 BASE_ENV = {"PATH": SYSTEM + "/bin:/usr/bin:/bin", "HOME": "/work", "TMPDIR": "/tmp"}
 
 
@@ -204,8 +206,15 @@ def commands_for(config, work, step, *, node_id: str | None = None):
     return [builder(config, work, step)]
 
 
+def incus_ready_probe(name: str) -> list[str]:
+    # GOTCHA: `incus exec` passes no PATH, and images such as nixos-ci-runner have no
+    # /bin/true, so a bare `/usr/bin/env true` fails there forever.
+    # WHY: probe with the same PATH the step itself gets.
+    return ["incus", "exec", name, "--", "/usr/bin/env", "-i", "PATH=" + BASE_ENV["PATH"], "true"]
+
+
 def wait_incus_ready(name: str, timeout: float, *, poll_interval: float = 0.25) -> bool:
-    """Wait until an Incus guest can execute /usr/bin/env (NixOS init / VM agent)."""
+    """Wait until an Incus guest can execute `true` (NixOS init / VM agent)."""
     deadline = time.monotonic() + max(0.0, timeout)
     while True:
         remaining = deadline - time.monotonic()
@@ -213,7 +222,7 @@ def wait_incus_ready(name: str, timeout: float, *, poll_interval: float = 0.25) 
             return False
         try:
             probe = subprocess.run(
-                ["incus", "exec", name, "--", "/usr/bin/env", "true"],
+                incus_ready_probe(name),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -290,7 +299,12 @@ def run_commands(commands, output, timeout, *, incus_ready_timeout: float = 0.0)
                 and cmd[:2] == ["incus", "exec"]
                 and len(cmd) >= 3
             ):
-                wait_incus_ready(cmd[2], min(incus_ready_timeout, max(0.0, deadline - time.monotonic())))
+                if not wait_incus_ready(cmd[2], min(incus_ready_timeout, max(0.0, deadline - time.monotonic()))):
+                    # Fail the step rather than run it in a guest that never answered.
+                    if output is not None:
+                        output.write(f"afo-microvm-worker: guest {cmd[2]} not ready after {incus_ready_timeout:g}s\n".encode())
+                        output.flush()
+                    return GUEST_NOT_READY
             code = invoke(cmd, max(0, deadline - time.monotonic()))
             if code:
                 return code
