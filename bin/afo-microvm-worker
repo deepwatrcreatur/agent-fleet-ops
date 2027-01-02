@@ -70,6 +70,20 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return 0 if receipt.status == "succeeded" else 1
 
 
+def _cmd_bench(args: argparse.Namespace) -> int:
+    from afo.microvm_bench import bench
+
+    spec = parse_microvm_work_unit(json.loads(Path(args.spec).read_text()))
+    steps = [s for s in spec.steps if s.kind == "exec"]
+    if not steps:
+        raise WorkUnitError("bench needs an exec step")
+    if args.reps < 1:
+        raise WorkUnitError("--reps must be at least 1")
+    result = bench(sandbox_config(spec, args.driver), Path(args.cwd).resolve(strict=True), steps[0], args.reps)
+    print(json.dumps(result if args.samples else {k: v for k, v in result.items() if k != "samples"}))
+    return 0 if not result["failed"] else 1
+
+
 def _cmd_sweep_orphans(args: argparse.Namespace) -> int:
     swept = sweep_orphaned_incus_guests(args.node)
     print(json.dumps({"node_id": args.node, "swept": swept}))
@@ -152,6 +166,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_wrk.add_argument("--poll-seconds", type=float, default=2.0, help="Idle poll interval when not --once")
     p_wrk.add_argument("--once", action="store_true", help="Claim and run at most one Work Unit, then exit")
     p_wrk.set_defaults(func=_cmd_pg_worker)
+
+    p_bench = sub.add_parser(
+        "bench",
+        help="Time launch/attach/ready/exec/delete for a spec's first exec step (docs/microvm-worker.md)",
+    )
+    p_bench.add_argument("--spec", required=True, help="Path to Work Unit JSON file")
+    p_bench.add_argument("--cwd", default=".", help="Source workspace (copied fresh for every run)")
+    p_bench.add_argument("--driver", choices=DRIVERS, default="auto")
+    p_bench.add_argument("--reps", type=int, default=5, help="Timed runs after one warm-up run")
+    p_bench.add_argument("--samples", action="store_true", help="Include every run's timings")
+    p_bench.set_defaults(func=_cmd_bench)
 
     p_sweep = sub.add_parser(
         "sweep-orphans", help="Delete orphaned ephemeral afo-* Incus guests owned by this node"

@@ -130,7 +130,7 @@
             cp -r ${./tests} tests
             chmod -R u+w bin tests
             patchShebangs bin
-            python3 -B -m unittest tests/test_microvm_worker.py -v
+            python3 -B -m unittest tests/test_microvm_worker.py tests/test_microvm_bench.py -v
             touch $out
           '';
           node-auth = pkgs.runCommand "afo-node-auth-tests" {
