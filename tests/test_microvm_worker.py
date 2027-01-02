@@ -156,9 +156,28 @@ class Worker(unittest.TestCase):
             with patch.object(runner.time, "sleep"):
                 code = runner.run_commands(commands, None, 30, incus_ready_timeout=5.0)
         self.assertEqual(code, 0)
-        self.assertEqual(run.call_args_list[2].args[0], ["incus", "exec", "afo-ready", "--", "/usr/bin/env", "true"])
-        self.assertEqual(run.call_args_list[3].args[0], ["incus", "exec", "afo-ready", "--", "/usr/bin/env", "true"])
+        probe = ["incus", "exec", "afo-ready", "--", "/usr/bin/env", "-i", "PATH=" + runner.BASE_ENV["PATH"], "true"]
+        self.assertEqual(run.call_args_list[2].args[0], probe)
+        self.assertEqual(run.call_args_list[3].args[0], probe)
         self.assertEqual(run.call_args_list[-1].args[0], ["incus", "delete", "--force", "afo-ready"])
+
+    def test_guest_that_never_gets_ready_fails_the_step_and_is_deleted(self):
+        config = self.config(driver="incus", guest_os="nixos")
+        commands = runner.build_incus_commands(config, self.cwd, self.spec.steps[0], "afo-ready")
+        clock = iter(range(0, 1000, 2))
+        with patch.object(subprocess, "run") as run, patch.object(runner.time, "sleep"), \
+                patch.object(runner.time, "monotonic", side_effect=lambda: float(next(clock))):
+            run.side_effect = lambda cmd, **kw: subprocess.CompletedProcess(
+                cmd, 127 if cmd[:2] == ["incus", "exec"] else 0)
+            with tempfile.TemporaryFile() as out:
+                code = runner.run_commands(commands, out, 300, incus_ready_timeout=10.0)
+                out.seek(0)
+                log = out.read().decode()
+        self.assertEqual(code, runner.GUEST_NOT_READY)
+        self.assertIn("not ready after 10s", log)
+        sent = [c.args[0] for c in run.call_args_list]
+        self.assertNotIn(commands[2], sent)  # the step itself never ran
+        self.assertEqual(sent[-1], ["incus", "delete", "--force", "afo-ready"])
 
     def test_microvm(self):
         with patch.dict(os.environ, AFO_MICROVM_LAUNCHER="trusted-launch"):
